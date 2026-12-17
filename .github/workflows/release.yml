@@ -5,6 +5,12 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (vX.Y.Z) to sign and publish a GitHub Release for, using the files already on PyPI"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -12,6 +18,7 @@ permissions:
 jobs:
   build:
     name: Build distribution
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -35,7 +42,7 @@ jobs:
 
   publish-to-testpypi:
     name: Publish to TestPyPI
-    if: github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: [build]
     runs-on: ubuntu-latest
     environment:
@@ -57,7 +64,7 @@ jobs:
 
   publish-to-pypi:
     name: Publish to PyPI
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: [build]
     runs-on: ubuntu-latest
     environment:
@@ -76,37 +83,63 @@ jobs:
 
   github-release:
     name: Sign and create GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # After a tag's PyPI publish, or on demand (workflow_dispatch) for an
+    # existing tag, in which case the files already on PyPI are signed.
+    if: >-
+      ${{ !cancelled() && (
+        github.event_name == 'workflow_dispatch' ||
+        (startsWith(github.ref, 'refs/tags/v') &&
+         needs.publish-to-pypi.result == 'success')) }}
     needs: [publish-to-pypi]
     runs-on: ubuntu-latest
     permissions:
       contents: write
       id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
-      - name: Download distributions
+      - name: Check the tag
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Bad tag: $RELEASE_TAG"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --silent
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "A release for $RELEASE_TAG already exists"; exit 1
+          fi
+      - name: Download distributions built for this tag
+        if: github.event_name == 'push'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: python-package-distributions
           path: dist/
+      - name: Download the files already on PyPI
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          mkdir dist
+          python3 - "${RELEASE_TAG#v}" <<'PY'
+          import hashlib, json, sys, urllib.request
+          version = sys.argv[1]
+          url = f"https://pypi.org/pypi/ltasg/{version}/json"
+          with urllib.request.urlopen(url) as r:
+              files = json.load(r)["urls"]
+          assert files, f"PyPI has no files for ltasg {version}"
+          for f in files:
+              with urllib.request.urlopen(f["url"]) as r:
+                  data = r.read()
+              assert hashlib.sha256(data).hexdigest() == f["digests"]["sha256"], f["filename"]
+              open(f"dist/{f['filename']}", "wb").write(data)
+              print("downloaded", f["filename"])
+          PY
       - name: Sign distributions with Sigstore
-        uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0
-        with:
-          inputs: >-
-            ./dist/*.tar.gz
-            ./dist/*.whl
-          release-signing-artifacts: false
+        run: |
+          python3 -m pip install 'sigstore == 4.6.0'
+          sigstore sign dist/*.whl dist/*.tar.gz
+          ls -l dist
       - name: Create GitHub Release with generated notes
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: >-
-          gh release create
-          '${{ github.ref_name }}'
-          --repo '${{ github.repository }}'
+          gh release create "$RELEASE_TAG"
+          --repo "$GITHUB_REPOSITORY"
+          --verify-tag
+          --title "$RELEASE_TAG"
           --generate-notes
-      - name: Upload artifact signatures
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          gh release upload
-          '${{ github.ref_name }}' dist/*.sigstore.json
-          --repo '${{ github.repository }}'
+          dist/*.whl dist/*.tar.gz dist/*.sigstore.json
