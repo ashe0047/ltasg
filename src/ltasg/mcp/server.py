@@ -32,13 +32,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from functools import wraps
-from typing import Annotated, Any, Literal, cast
+from typing import Annotated, Any, Literal
 
 from aiohttp import ClientError
 
 from ltasg import __version__
 from ltasg.api import LTADataMall, LTADataMallHTTPError
-from ltasg.constants import DEFAULT_BASE_URL, LTA_SERVICES, TransportType
+from ltasg.constants import DEFAULT_BASE_URL
 from ltasg.other import Other
 from ltasg.traffic import Traffic
 from ltasg.transport.bus import Bus
@@ -53,6 +53,7 @@ INSTALL_HINT = (
 
 #: Bus stops barely change; cache the full list (11+ paginated calls) for a day.
 BUS_STOPS_TTL_SECONDS = 24 * 60 * 60
+BUS_STOPS_RETRY_SECONDS = 60.0  # pause after a failed stop-list refresh
 
 TRAIN_LINES = ("EWL", "NSL", "NEL", "CCL", "DTL", "TEL", "CGL", "BPL", "SLRT", "PLRT")
 
@@ -125,6 +126,20 @@ def pick(record: dict[str, Any], keys: Sequence[str]) -> dict[str, Any]:
     return {k: record[k] for k in keys if record.get(k) not in (None, "")}
 
 
+def clean_text(value: str | None, name: str, *, required: bool = False) -> str | None:
+    """Strip ``value``; blank counts as missing.
+
+    A whitespace-only string is truthy, so it would otherwise slip past
+    ``if value`` checks and turn into "match everything" upstream.
+    """
+    text = (value or "").strip()
+    if text:
+        return text
+    if required:
+        raise InputError(f"{name} must not be blank.")
+    return None
+
+
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
     """Great-circle distance in metres."""
     p1, p2 = math.radians(lat1), math.radians(lat2)
@@ -185,12 +200,20 @@ def _check_bus_stop_code(code: str) -> str:
     return code
 
 
-def _minutes_until(eta: str, now: datetime) -> int | None:
+def _parse_arrival(eta: Any) -> datetime | None:
+    """Aware ISO timestamp as Singapore time; ``None`` if empty/naive/invalid."""
+    if not eta:
+        return None
     try:
-        when = datetime.fromisoformat(eta)
+        dt = datetime.fromisoformat(str(eta))
     except ValueError:
         return None
-    if when.tzinfo is None:
+    return dt.astimezone(SGT) if dt.tzinfo else None
+
+
+def _minutes_until(eta: str, now: datetime) -> int | None:
+    when = _parse_arrival(eta)
+    if when is None:
         return None
     return max(0, round((when - now).total_seconds() / 60))
 
@@ -250,10 +273,8 @@ def enforce_size(result: dict[str, Any], max_bytes: int = MAX_RESPONSE_BYTES) ->
 
 
 def _hhmm(iso: str) -> str:
-    try:
-        return datetime.fromisoformat(iso).strftime("%H:%M")
-    except ValueError:
-        return iso
+    when = _parse_arrival(iso)
+    return _clock(when) if when else iso
 
 
 def crowd_timeline(
@@ -341,6 +362,10 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
+def _terms(query: str) -> list[str]:
+    return query.casefold().split()
+
+
 def _stop_matches(stop: dict[str, Any], terms: Sequence[str]) -> bool:
     hay = (
         f"{stop.get('BusStopCode', '')} {stop.get('Description', '')} "
@@ -351,8 +376,7 @@ def _stop_matches(stop: dict[str, Any], terms: Sequence[str]) -> bool:
 
 def match_stops_by_text(stops: Sequence[dict[str, Any]], query: str) -> list[dict]:
     """Stops whose code/name/road contain every word of ``query``, best first."""
-    terms = query.casefold().split()
-    found = [s for s in stops if _stop_matches(s, terms)]
+    found = [s for s in stops if _stop_matches(s, _terms(query))]
     q = query.casefold()
     found.sort(
         key=lambda s: (
@@ -399,16 +423,6 @@ def split_services(values: Sequence[str] | None) -> set[str]:
     for value in values or []:
         out.update(p.casefold() for p in re.split(r"[,\s]+", str(value)) if p)
     return out
-
-
-def _parse_arrival(eta: Any) -> datetime | None:
-    if not eta:
-        return None
-    try:
-        dt = datetime.fromisoformat(str(eta))
-    except ValueError:
-        return None
-    return dt.astimezone(SGT) if dt.tzinfo else None
 
 
 def build_departure_plan(
@@ -569,6 +583,8 @@ class AppState:
     _stops: list[dict[str, Any]] | None = field(default=None, repr=False)
     _stops_loaded_at: float = field(default=0.0, repr=False)
     _stops_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    _stops_retry_at: float = field(default=0.0, repr=False)
+    _stops_error: BaseException | None = field(default=None, repr=False)
 
     @classmethod
     def from_client(cls, client: Any) -> "AppState":
@@ -591,27 +607,41 @@ class AppState:
         self, bus_stop_code: str, service_no: str | None = None
     ) -> list[dict[str, Any]]:
         """Raw v3 arrival records for a stop (optionally one service)."""
-        if service_no:
-            return await self.bus.arrival(bus_stop_code, service_no.strip())  # type: ignore[arg-type]
-        # Bus.arrival() requires a service; the API doesn't, so go via the same
-        # shared client for the "everything at this stop" case.
-        bus_endpoints = cast(
-            dict[str, str],
-            LTA_SERVICES["PUBLIC_TRANSPORT_SERVICES"][TransportType.BUS],
-        )
-        return await self.bus.lta_api.fetch(
-            bus_endpoints["ARRIVAL"],
-            query_params={"BusStopCode": bus_stop_code},
-            records_key="Services",
-        )
+        # DataMall treats an empty ServiceNo as "every service at the stop"
+        # (checked against the live API), and Bus.arrival() always sends the
+        # parameter, so no need to reach into the SDK's client for that case.
+        return await self.bus.arrival(bus_stop_code, (service_no or "").strip())  # type: ignore[arg-type]
 
     async def bus_stops(self) -> list[dict[str, Any]]:
-        """All bus stops, cached for :data:`BUS_STOPS_TTL_SECONDS`."""
+        """All bus stops, cached for :data:`BUS_STOPS_TTL_SECONDS`.
+
+        If a refresh fails (for example HTTP 429) the previous list is served
+        instead, and the upstream is left alone for
+        :data:`BUS_STOPS_RETRY_SECONDS` rather than retried by every call.
+        With no previous list, calls during that pause re-raise the last error.
+        """
         async with self._stops_lock:
-            fresh = time.monotonic() - self._stops_loaded_at < BUS_STOPS_TTL_SECONDS
-            if self._stops is None or not fresh:
+            now = time.monotonic()
+            if self._stops is not None and now - self._stops_loaded_at < (
+                BUS_STOPS_TTL_SECONDS
+            ):
+                return self._stops
+            if now < self._stops_retry_at:
+                if self._stops is not None:
+                    return self._stops
+                assert self._stops_error is not None
+                raise self._stops_error
+            try:
                 self._stops = await self.bus.stops()
-                self._stops_loaded_at = time.monotonic()
+            except Exception as exc:
+                self._stops_retry_at = time.monotonic() + BUS_STOPS_RETRY_SECONDS
+                self._stops_error = exc
+                if self._stops is not None:
+                    return self._stops
+                raise
+            self._stops_loaded_at = time.monotonic()
+            self._stops_retry_at = 0.0
+            self._stops_error = None
             return self._stops
 
 
@@ -708,6 +738,9 @@ def build_server(client: Any | None = None, *, auth_token: str | None = None) ->
         ),
         lifespan=app_lifespan,
         version=__version__,
+        # Unexpected exceptions reach the caller as a generic error; known
+        # upstream failures are turned into clear ToolErrors by ``tool``.
+        mask_error_details=True,
         auth=_bearer_verifier(auth_token) if auth_token else None,
     )
     _advertise_only_what_is_used(mcp)
@@ -958,7 +991,7 @@ def build_server(client: Any | None = None, *, auth_token: str | None = None) ->
         per service, with crowding and wheelchair access. Omit service_no to see
         every service at the stop."""
         code = _check_bus_stop_code(bus_stop_code)
-        services = await app(ctx).arrivals(code, service_no)
+        services = await app(ctx).arrivals(code, clean_text(service_no, "service_no"))
         return {
             "bus_stop_code": code,
             "services": trim_bus_arrivals(services, _now()),
@@ -978,6 +1011,7 @@ def build_server(client: Any | None = None, *, auth_token: str | None = None) ->
     ) -> dict:
         """Find bus stops by name/road/code, or near a coordinate (or both).
         Use this to get the 5-digit code needed by bus_arrivals."""
+        query = clean_text(query, "query")
         if not query and lat is None:
             raise InputError("Provide a text query, or lat and long, or both.")
         if (lat is None) != (long is None):
@@ -990,7 +1024,7 @@ def build_server(client: Any | None = None, *, auth_token: str | None = None) ->
         if lat is not None and long is not None:
             matches = list(nearest(stops, lat, long, radius_km))  # type: ignore[arg-type]
         if query:
-            terms = query.casefold().split()
+            terms = _terms(query)
             matches = [(d, st) for d, st in matches if _stop_matches(st, terms)]
             if lat is None:
                 ranked = match_stops_by_text([st for _, st in matches], query)
@@ -1018,9 +1052,10 @@ def build_server(client: Any | None = None, *, auth_token: str | None = None) ->
     ) -> dict:
         """Operator, category, terminal stop codes and frequencies (minutes) for a
         bus service, per direction."""
-        records = await app(ctx).bus.services(service_no.strip())
+        wanted = clean_text(service_no, "service_no", required=True)
+        records = await app(ctx).bus.services(wanted)
         if not records:
-            raise InputError(f"No bus service '{service_no}' found.")
+            raise InputError(f"No bus service '{wanted}' found.")
         directions = [
             {
                 "direction": r.get("Direction"),
@@ -1094,7 +1129,7 @@ def build_server(client: Any | None = None, *, auth_token: str | None = None) ->
         """Platform crowd level (low/moderate/high) per station on a line, now or
         forecast. Forecasts cover the next `hours` as runs of "from HH:MM: level"."""
         a = app(ctx)
-        want = station.strip().upper() if station else None
+        want = (clean_text(station, "station") or "").upper() or None
         if not forecast:
             rows = await a.train.station_crowd_density_realtime(train_line)
             stations = [
@@ -1280,6 +1315,7 @@ def build_server(client: Any | None = None, *, auth_token: str | None = None) ->
     ) -> dict:
         """Available carpark lots (HDB, LTA, URA) filtered by name and/or
         proximity; nearest first when lat/long given."""
+        query = clean_text(query, "query")
         if not query and lat is None:
             raise InputError("Provide a text query, or lat and long, or both.")
         if (lat is None) != (long is None):
@@ -1339,7 +1375,8 @@ def build_server(client: Any | None = None, *, auth_token: str | None = None) ->
         """Bicycle parking near a point: rack type/count and whether sheltered."""
         _check_coords(lat, long)
         rows = await app(ctx).other.bicycle_parking(lat, long, radius_km)
-        hits = nearest(rows, lat, long, radius_km * 1.5)  # API radius is approximate
+        # DataMall's radius is approximate, so enforce the one that was asked for.
+        hits = nearest(rows, lat, long, radius_km)
         return {
             "total": len(hits),
             "locations": [
