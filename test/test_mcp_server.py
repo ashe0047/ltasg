@@ -187,7 +187,8 @@ async def test_bus_arrivals_trims_and_computes_minutes():
     data, fake = await call(
         {"v3/BusArrival": [ARRIVAL]}, "bus_arrivals", bus_stop_code="83139"
     )
-    assert fake.calls == [("v3/BusArrival", {"BusStopCode": "83139"})]
+    # An empty ServiceNo means "every service" to DataMall (verified live).
+    assert fake.calls == [("v3/BusArrival", {"BusStopCode": "83139", "ServiceNo": ""})]
     (svc,) = data["services"]
     assert svc["service"] == "63" and svc["operator"] == "SBST"
     first, second = svc["next_buses"]  # NextBus3 has no ETA and is dropped
@@ -1108,7 +1109,7 @@ async def test_plan_departure_by_code_is_stateless_and_complete():
     data, fake = await call(
         PLAN_ROUTES, "plan_departure", bus_stop="83139", walk_minutes=5
     )
-    assert ("v3/BusArrival", {"BusStopCode": "83139"}) in fake.calls
+    assert ("v3/BusArrival", {"BusStopCode": "83139", "ServiceNo": ""}) in fake.calls
     assert not any(e == "BusStops" for e, _ in fake.calls)  # code needs no lookup
     assert data["as_of"] == "20:00" and data["timezone"] == "Asia/Singapore"
     assert data["stop"]["code"] == "83139" and data["walk_minutes"] == 5
@@ -1143,7 +1144,7 @@ async def test_plan_departure_unknown_name_and_leading_zero_code():
     _, fake = await call(
         PLAN_ROUTES, "plan_departure", bus_stop="01012", walk_minutes=3
     )
-    assert ("v3/BusArrival", {"BusStopCode": "01012"}) in fake.calls
+    assert ("v3/BusArrival", {"BusStopCode": "01012", "ServiceNo": ""}) in fake.calls
 
 
 async def test_plan_departure_service_filter_accepts_comma_strings():
@@ -1284,3 +1285,200 @@ async def test_plan_departure_by_name_also_reports_progress_when_cold():
     ) as c:
         await c.call_tool("plan_departure", {"bus_stop": "parkway", "walk_minutes": 3})
     assert events and "bus stop list" in events[0]
+
+
+# ----------------------------------------------------------------------
+# Review fixes: blank input, stop-cache resilience, error masking, radius
+# ----------------------------------------------------------------------
+
+
+async def test_bus_arrivals_service_filter_is_stripped_and_blank_means_all():
+    _, fake = await call(
+        {"v3/BusArrival": [ARRIVAL]},
+        "bus_arrivals",
+        bus_stop_code="83139",
+        service_no=" 63 ",
+    )
+    assert fake.calls[0][1] == {"BusStopCode": "83139", "ServiceNo": "63"}
+    _, fake = await call(
+        {"v3/BusArrival": [ARRIVAL]},
+        "bus_arrivals",
+        bus_stop_code="83139",
+        service_no="   ",
+    )
+    assert fake.calls[0][1] == {"BusStopCode": "83139", "ServiceNo": ""}
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t \n"])
+async def test_blank_text_is_rejected_before_any_upstream_call(blank):
+    for tool, args in [
+        ("find_bus_stops", {"query": blank}),
+        ("carpark_availability", {"query": blank}),
+    ]:
+        fake = FakeClient({})
+        async with Client(srv.build_server(fake)) as c:
+            with pytest.raises(ToolError, match="query"):
+                await c.call_tool(tool, args)
+        assert fake.calls == [], tool
+    fake = FakeClient({})
+    async with Client(srv.build_server(fake)) as c:
+        with pytest.raises(ToolError, match="blank"):
+            await c.call_tool("bus_service_info", {"service_no": blank})
+    # Used to download every service (a large paged fetch) for "   ".
+    assert fake.calls == []
+
+
+async def test_blank_query_with_coordinates_falls_back_to_the_coordinates():
+    data, _ = await call(
+        {"BusStops": STOPS}, "find_bus_stops", query="  ", lat=1.2966, long=103.8521
+    )
+    assert {s["bus_stop_code"] for s in data["stops"]} == {"01012", "01013"}
+
+
+def test_clean_text():
+    assert srv.clean_text(None, "x") is None
+    assert srv.clean_text("  ", "x") is None
+    assert srv.clean_text(" a b ", "x") == "a b"
+    with pytest.raises(srv.InputError, match="x must not be blank"):
+        srv.clean_text(" ", "x", required=True)
+
+
+class _Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _state(monkeypatch, fake):
+    clock = _Clock()
+    monkeypatch.setattr(srv.time, "monotonic", clock)
+    return srv.AppState.from_client(fake), clock
+
+
+async def test_stop_cache_serves_stale_list_when_refresh_fails_and_backs_off(
+    monkeypatch,
+):
+    fake = FakeClient({"BusStops": STOPS})
+    state, clock = _state(monkeypatch, fake)
+    assert await state.bus_stops() == STOPS
+    fake.routes["BusStops"] = LTADataMallHTTPError("BusStops", 429)
+
+    clock.t += srv.BUS_STOPS_TTL_SECONDS + 1  # expired: refresh is attempted
+    assert await state.bus_stops() == STOPS  # ... fails, stale list is served
+    attempts = sum(1 for e, _ in fake.calls if e == "BusStops")
+    assert attempts == 2
+
+    clock.t += srv.BUS_STOPS_RETRY_SECONDS - 1  # still backing off
+    assert await state.bus_stops() == STOPS
+    assert sum(1 for e, _ in fake.calls if e == "BusStops") == attempts
+
+    clock.t += 2  # back-off over: one more try, which now succeeds
+    fake.routes["BusStops"] = STOPS[:1]
+    assert await state.bus_stops() == STOPS[:1]
+    assert sum(1 for e, _ in fake.calls if e == "BusStops") == attempts + 1
+    await state.bus_stops()  # fresh again
+    assert sum(1 for e, _ in fake.calls if e == "BusStops") == attempts + 1
+
+
+async def test_stop_cache_cold_failure_is_not_retried_on_every_call(monkeypatch):
+    fake = FakeClient({"BusStops": LTADataMallHTTPError("BusStops", 429)})
+    state, clock = _state(monkeypatch, fake)
+    with pytest.raises(LTADataMallHTTPError):
+        await state.bus_stops()
+    with pytest.raises(LTADataMallHTTPError):  # same error, no new upstream call
+        await state.bus_stops()
+    assert len(fake.calls) == 1
+    clock.t += srv.BUS_STOPS_RETRY_SECONDS + 1
+    fake.routes["BusStops"] = STOPS
+    assert await state.bus_stops() == STOPS
+    assert len(fake.calls) == 2
+
+
+async def test_stop_lookup_tool_reports_rate_limit_during_backoff():
+    routes = {"BusStops": LTADataMallHTTPError("BusStops", 429)}
+    fake = FakeClient(routes)
+    async with Client(srv.build_server(fake)) as c:
+        for _ in range(2):
+            with pytest.raises(ToolError, match="rate limit"):
+                await c.call_tool("find_bus_stops", {"query": "victoria"})
+    assert len(fake.calls) == 1
+
+
+async def test_unexpected_errors_are_masked_but_known_ones_stay_clear():
+    secret = "token=abc123 /home/user/secret/path"
+    msg = await call_error(
+        {"BusServices": RuntimeError(secret)}, "bus_service_info", service_no="63"
+    )
+    assert "abc123" not in msg and "/home/user" not in msg
+    msg = await call_error(
+        {"BusServices": LTADataMallHTTPError("BusServices", 429)},
+        "bus_service_info",
+        service_no="63",
+    )
+    assert "rate limit" in msg
+    assert "No bus service" in await call_error(
+        {"BusServices": []}, "bus_service_info", service_no="999"
+    )
+
+
+async def test_bicycle_parking_respects_the_requested_radius():
+    def rack(name, lat):
+        return {
+            "Description": name,
+            "Latitude": lat,
+            "Longitude": 103.856,
+            "RackType": "Yellow Box",
+            "RackCount": 4,
+            "ShelterIndicator": "N",
+        }
+
+    rows = [rack("near", 1.3027), rack("outside", 1.3054)]  # ~300 m and ~600 m
+    data, _ = await call(
+        {"BicycleParkingv2": rows},
+        "bicycle_parking_nearby",
+        lat=1.3,
+        long=103.856,
+        radius_km=0.5,
+    )
+    assert [x["description"] for x in data["locations"]] == ["near"]
+    data, _ = await call(
+        {"BicycleParkingv2": rows},
+        "bicycle_parking_nearby",
+        lat=1.3,
+        long=103.856,
+        radius_km=1.0,
+    )
+    assert [x["description"] for x in data["locations"]] == ["near", "outside"]
+
+
+def test_time_helpers_share_one_parser():
+    aware = "2026-01-01T12:05:00+00:00"
+    assert srv._parse_arrival(aware).hour == 20  # converted to Singapore time
+    assert srv._parse_arrival("2026-01-01T12:05:00") is None  # naive
+    assert srv._parse_arrival("nonsense") is None and srv._parse_arrival("") is None
+    assert srv._minutes_until(aware, NOW) == 5
+    assert srv._minutes_until("2026-01-01T11:00:00+00:00", NOW) == 0  # past
+    assert srv._minutes_until("2026-01-01T12:05:00", NOW) is None
+    assert srv._hhmm("2026-01-01T07:30:00+08:00") == "07:30"
+    assert srv._hhmm("bad") == "bad"
+
+
+@pytest.mark.parametrize(
+    "exc,needle",
+    [
+        (LTADataMallHTTPError("X", 404), "not found"),
+        (LTADataMallHTTPError("X", 503), "problems"),
+        (LTADataMallHTTPError("X", 418), "HTTP 418"),
+        (TimeoutError(), "timed out"),
+        (srv.ClientError(), "Could not reach"),
+    ],
+)
+def test_describe_error_covers_every_branch(exc, needle):
+    assert needle in (srv.describe_error(exc) or "")
+    assert srv.describe_error(ValueError("x")) is None
+
+
+def test_limit_clamps():
+    assert srv._limit(0) == 1 and srv._limit(500) == 50 and srv._limit(7) == 7

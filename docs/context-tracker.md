@@ -848,3 +848,11 @@ Branch `claude/morning-commute-plan-departure`, stacked on PR #45; separate draf
 - The v1.1.0 GitHub Release job failed at setup: `sigstore/gh-action-sigstore-python` defaults to `release-signing-artifacts: true`, which uses `softprops/action-gh-release`, and the repo's Actions policy only allows GitHub-owned or verified actions. The workflow already creates the release and uploads `*.sigstore.json` with `gh`, so the sigstore step now sets `release-signing-artifacts: false`.
 - TestPyPI "missing" 1.1.0 was index lag: the main-branch run uploaded it, and `skip-existing: true` correctly skipped 1.0.0 on the earlier merges. The package appeared in the JSON API a few minutes later.
 - Open dependabot PRs were folded into one `chore(deps)` commit; `chore`/`ci` commits do not trigger a version bump.
+
+## MCP review fixes, items 3-8 (2026-12-17)
+- Blank text: `clean_text()` strips and treats whitespace-only as missing for `query`, `service_no` and `station`. `bus_service_info("  ")` used to download every bus service.
+- Stop list: a failed refresh serves the previous list and pauses upstream retries for `BUS_STOPS_RETRY_SECONDS` (60 s); with no previous list the last error is re-raised during the pause (so a 429 is not retried by every call).
+- `bicycle_parking_nearby` filters at the requested radius (was 1.5x).
+- `FastMCP(mask_error_details=True)`: unexpected exceptions reach callers as a generic error; known upstream failures still become clear `ToolError`s.
+- `AppState.arrivals` no longer reads `Bus.lta_api` or `LTA_SERVICES`: `Bus.arrival(code, "")` works because DataMall treats an empty `ServiceNo` as all services (checked live: same 11 services as omitting it). Duplicate time helpers now share `_parse_arrival`; stop-term splitting shares `_terms`.
+- Tests: +18 (stale/back-off, blank input, masking, radius, helpers, every `describe_error` branch). Mutation-checked: 1.5x radius, unmasked errors, no stale fallback.
