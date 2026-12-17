@@ -840,3 +840,6 @@ Branch `claude/morning-commute-plan-departure`, stacked on PR #45; separate draf
 
 - Unit/fixture tests cover the planner, time parsing, stop resolution, errors, prompt, capabilities, progress and auth (mutation-checked). The smoke test now covers HTTP with a token: 401 for a missing/wrong token, success with the right one, and a refusal to start off loopback without a token.
 - Live (DataMall key in the environment, not stored anywhere): plan_departure by code and by name, a window beyond the 3-bus horizon, and cold-load progress events were exercised against real data.
+
+## semantic-release build step (2026-12-17)
+- `semantic-release.yml` ran `python -m build` (via `build_command`) without `build` installed. Earlier runs never had a releasable commit, so the failure was latent until the MCP merges. Fixed by installing `build >= 1.2` in that job.
