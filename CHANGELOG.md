@@ -2,6 +2,71 @@
 
 <!-- version list -->
 
+## v1.1.0 (2026-12-17)
+
+### Bug Fixes
+
+- **deps**: Require aiohttp >= 3.14.4 ([#45](https://github.com/ashe0047/ltasg/pull/45),
+  [`6acfb83`](https://github.com/ashe0047/ltasg/commit/6acfb832dabec4965c59ca53b317afc096a00595))
+
+- **mcp**: Correct EV and forecast handling from live data; bound output size
+  ([#45](https://github.com/ashe0047/ltasg/pull/45),
+  [`6acfb83`](https://github.com/ashe0047/ltasg/commit/6acfb832dabec4965c59ca53b317afc096a00595))
+
+- **mcp**: Use literal text in missing-key message (CodeQL false positive)
+  ([#45](https://github.com/ashe0047/ltasg/pull/45),
+  [`6acfb83`](https://github.com/ashe0047/ltasg/commit/6acfb832dabec4965c59ca53b317afc096a00595))
+
+### Chores
+
+- Professionalize and harden public repository
+  ([`a17b7c0`](https://github.com/ashe0047/ltasg/commit/a17b7c0c422a6bae1af633b920964447d48ea259))
+
+- **deps**: Bump pinned aiohttp, multidict, yarl and setuptools
+  ([#45](https://github.com/ashe0047/ltasg/pull/45),
+  [`6acfb83`](https://github.com/ashe0047/ltasg/commit/6acfb832dabec4965c59ca53b317afc096a00595))
+
+### Continuous Integration
+
+- Install build in the semantic-release job ([#47](https://github.com/ashe0047/ltasg/pull/47),
+  [`aa687a6`](https://github.com/ashe0047/ltasg/commit/aa687a61b19e329bb0f91041da5c10bdb3ffdc56))
+
+- Tolerate duplicate TestPyPI files
+  ([`c173bfd`](https://github.com/ashe0047/ltasg/commit/c173bfd1ee63061170b5bd34bc60bcfc4d85b15b))
+
+- Upgrade CodeQL action to v4
+  ([`4c60014`](https://github.com/ashe0047/ltasg/commit/4c6001409d78883d480ca7b92afe3ba39153a65d))
+
+- **mcp**: Smoke-test the ltasg-mcp entry point over stdio and HTTP
+  ([#45](https://github.com/ashe0047/ltasg/pull/45),
+  [`6acfb83`](https://github.com/ashe0047/ltasg/commit/6acfb832dabec4965c59ca53b317afc096a00595))
+
+### Documentation
+
+- Record dependency rollout completion
+  ([`d3b7486`](https://github.com/ashe0047/ltasg/commit/d3b7486aa445f956ef66682f0f39e11464752912))
+
+- Record hardening rollout verification
+  ([`6c043ab`](https://github.com/ashe0047/ltasg/commit/6c043abf257ff992c27c197b489e97a89587a59e))
+
+- Record PyPI approval hardening
+  ([`028f9d9`](https://github.com/ashe0047/ltasg/commit/028f9d9bc0be227093c75889db7d426102a61ec5))
+
+### Features
+
+- **mcp**: Add optional FastMCP server (ltasg-mcp)
+  ([#45](https://github.com/ashe0047/ltasg/pull/45),
+  [`6acfb83`](https://github.com/ashe0047/ltasg/commit/6acfb832dabec4965c59ca53b317afc096a00595))
+
+- **mcp**: Add optional FastMCP server exposed as ltasg-mcp
+  ([#45](https://github.com/ashe0047/ltasg/pull/45),
+  [`6acfb83`](https://github.com/ashe0047/ltasg/commit/6acfb832dabec4965c59ca53b317afc096a00595))
+
+- **mcp**: Plan_departure tool, morning_commute prompt, HTTP auth
+  ([#46](https://github.com/ashe0047/ltasg/pull/46),
+  [`15223ef`](https://github.com/ashe0047/ltasg/commit/15223efd0efdfe6f9869145c3797f7e32729f311))
+
+
 ## v1.0.0 (2026-07-18)
 
 ### Bug Fixes

@@ -1,6 +1,6 @@
 """ltasg — LTA DataMall API Wrapper Library for Python."""
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from .other import Other as Other
 from .traffic import Traffic as Traffic
