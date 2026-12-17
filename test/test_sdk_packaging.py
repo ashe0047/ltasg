@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import email
 import email.policy
+import re
 import subprocess
 import sys
 import tarfile
@@ -47,7 +48,8 @@ def build_output() -> tuple[dict[str, str], list[str]]:
                 for entry in zf.namelist():
                     if entry.endswith("METADATA"):
                         info["metadata"] = zf.read(entry).decode("utf-8")
-                        break
+                    elif entry.endswith("entry_points.txt"):
+                        info["entry_points"] = zf.read(entry).decode("utf-8")
         elif name.endswith(".tar.gz"):
             info["sdist"] = str(artifact)
     assert "wheel" in info, "wheel artifact not produced"
@@ -131,11 +133,50 @@ def test_metadata_requires_dist(build_output) -> None:
     )
 
 
+def _requires_dist(info: dict[str, str]) -> list[str]:
+    msg = email.message_from_string(info["metadata"], policy=email.policy.compat32)
+    return msg.get_all("Requires-Dist", [])
+
+
+def test_wheel_contains_mcp_server_modules(build_output) -> None:
+    info, _ = build_output
+    with zipfile.ZipFile(Path(info["wheel"])) as zf:
+        names = set(zf.namelist())
+    assert "ltasg/mcp/__init__.py" in names
+    assert "ltasg/mcp/server.py" in names
+
+
+def test_base_install_requires_only_aiohttp(build_output) -> None:
+    info, _ = build_output
+    base = [r for r in _requires_dist(info) if "extra ==" not in r]
+    assert len(base) == 1 and base[0].lower().startswith("aiohttp"), (
+        f"core SDK must depend only on aiohttp, got: {base}"
+    )
+
+
+def test_mcp_extra_declares_fastmcp(build_output) -> None:
+    info, _ = build_output
+    msg = email.message_from_string(info["metadata"], policy=email.policy.compat32)
+    assert "mcp" in msg.get_all("Provides-Extra", [])
+    mcp_deps = [
+        r for r in _requires_dist(info) if re.search(r"extra == ['\"]mcp['\"]", r)
+    ]
+    assert any(r.lower().startswith("fastmcp") for r in mcp_deps), mcp_deps
+
+
+def test_ltasg_mcp_console_script(build_output) -> None:
+    info, _ = build_output
+    entry_points = info.get("entry_points", "")
+    assert "[console_scripts]" in entry_points
+    assert "ltasg-mcp = ltasg.mcp.server:main" in entry_points
+
+
 def _import_check_script() -> str:
     return textwrap.dedent("""\
         from ltasg import Bus, Train, Taxi, Traffic, Other
         from ltasg.api import LTADataMall
         import ltasg
+        import ltasg.mcp.server  # must import without the optional fastmcp extra
         print(f"OK version={getattr(ltasg, '__version__', 'unknown')}")
     """)
 

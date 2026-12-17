@@ -798,3 +798,19 @@ python3 -m unittest test.test.TestTrafficE2E -v  # verify 3 new E2E tests pass
 - The `testpypi` environment accepts only `main` deployments. The `pypi` environment requires maintainer review and accepts only `v*` tag deployments.
 - The first post-merge CodeQL run passed but warned that CodeQL Action v3 will be deprecated in December 2026; the immutable CodeQL pins were upgraded to the v4 commit SHA `5595ccaf912efad79be6eef63a5619ff05969be3`.
 - Production PyPI environment administrator bypass is disabled; a maintainer review remains mandatory for `v*` deployments while `testpypi` remains automatic from `main`.
+
+## — Optional MCP server (2026-12-17) —
+
+### Decisions
+
+- The server lives in `src/ltasg/mcp/server.py` and is built on the standalone `fastmcp` package. It is an optional `mcp` extra (`fastmcp >= 4.2, < 5`, the only version line verified); `dependencies` still lists only `aiohttp`. `fastmcp` is also in the `dev` extra because CI runs `pytest test/` and `mypy` with only `.[dev]` installed.
+- The `ltasg-mcp` console script targets `ltasg.mcp.server:main`, which is imported before `main()` runs. FastMCP is therefore imported lazily inside `build_server()`/`main()`, and tools are registered inside `build_server()`. Do not add a top-level `fastmcp` import to that module, or the missing-extra install hint can never be shown. `from __future__ import annotations` is also deliberately absent: FastMCP resolves the tools' annotations (`Context`, `Annotated[...]`) at runtime and they are locals of `build_server()`.
+- One shared `LTADataMall` client is created in the lifespan (`LTA_API_KEY`) and assigned to each wrapper's `lta_api`, so the five SDK classes share a single aiohttp session. The core SDK is untouched.
+- 14 task-shaped read-only tools (all `readOnlyHint`). Passenger-volume, geospatial and batch endpoints are excluded because they return download links; traffic speed bands and bulk route dumps are excluded as too large to be useful to an LLM.
+- `Bus.arrival()` requires a service number although the API does not, so `bus_arrivals` without `service_no` calls the shared client directly with the `ARRIVAL` endpoint constant. Stop codes stay strings (leading zeros, e.g. `01012`).
+- Bus stops are cached in memory for 24 hours (11+ paginated calls to load).
+
+### Verification caveats
+
+- Field names for `PCDForecast`, `FacilitiesMaintenance`, `EVChargingPoints` and `PubFloodAlerts` were written from the DataMall guide without a live key in this session; the trimming uses `.get()` and degrades to missing fields rather than raising, and the EV and flood tools return capped raw records. Check them against a real key before relying on their shape.
+- Tests use FastMCP's in-memory `Client` with a fake `LTADataMall`; none call LTA. A stdio smoke test against a dummy key confirmed the console script starts, lists 14 tools, and maps a real HTTP 401 to a clear error.
