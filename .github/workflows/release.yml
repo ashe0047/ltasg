@@ -94,6 +94,7 @@ jobs:
           inputs: >-
             ./dist/*.tar.gz
             ./dist/*.whl
+          release-signing-artifacts: false
       - name: Create GitHub Release with generated notes
         env:
           GH_TOKEN: ${{ github.token }}
