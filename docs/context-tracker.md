@@ -798,3 +798,26 @@ python3 -m unittest test.test.TestTrafficE2E -v  # verify 3 new E2E tests pass
 - The `testpypi` environment accepts only `main` deployments. The `pypi` environment requires maintainer review and accepts only `v*` tag deployments.
 - The first post-merge CodeQL run passed but warned that CodeQL Action v3 will be deprecated in December 2026; the immutable CodeQL pins were upgraded to the v4 commit SHA `5595ccaf912efad79be6eef63a5619ff05969be3`.
 - Production PyPI environment administrator bypass is disabled; a maintainer review remains mandatory for `v*` deployments while `testpypi` remains automatic from `main`.
+
+## — Optional MCP server (2026-12-17) —
+
+### Decisions
+
+- The server lives in `src/ltasg/mcp/server.py` and is built on the standalone `fastmcp` package. It is an optional `mcp` extra (`fastmcp >= 4.2, < 5`, the only version line verified); `dependencies` still lists only `aiohttp`. `fastmcp` is also in the `dev` extra because CI runs `pytest test/` and `mypy` with only `.[dev]` installed.
+- The `ltasg-mcp` console script targets `ltasg.mcp.server:main`, which is imported before `main()` runs. FastMCP is therefore imported lazily inside `build_server()`/`main()`, and tools are registered inside `build_server()`. Do not add a top-level `fastmcp` import to that module, or the missing-extra install hint can never be shown. `from __future__ import annotations` is also deliberately absent: FastMCP resolves the tools' annotations (`Context`, `Annotated[...]`) at runtime and they are locals of `build_server()`.
+- One shared `LTADataMall` client is created in the lifespan (`LTA_API_KEY`) and assigned to each wrapper's `lta_api`, so the five SDK classes share a single aiohttp session. The core SDK is untouched.
+- 14 task-shaped read-only tools (all `readOnlyHint`). Passenger-volume, geospatial and batch endpoints are excluded because they return download links; traffic speed bands and bulk route dumps are excluded as too large to be useful to an LLM.
+- `Bus.arrival()` requires a service number although the API does not, so `bus_arrivals` without `service_no` calls the shared client directly with the `ARRIVAL` endpoint constant. Stop codes stay strings (leading zeros, e.g. `01012`).
+- Bus stops are cached in memory for 24 hours (11+ paginated calls to load).
+
+### Verification caveats
+
+- 2026-12-17 follow-up: `train_lift_maintenance`, `ev_charging_points` and `train_station_crowd` (both modes) were run against the live API and their handling corrected. `FacilitiesMaintenance` and `PCDRealTime` shapes were already right. `EVChargingPoints` is wrapped (`[{"evLocationsData": [station, ...]}]`) and nested (`chargingPoints` -> `plugTypes` -> `evIds`), so the tool now returns per-station aggregates. `PCDForecast` is ~95 KB per line (33 stations x 48 half-hour intervals), so the tool returns a run-length timeline for the next `hours` (default 3). Tool results are additionally capped at `MAX_RESPONSE_BYTES` (20 KB) by `enforce_size`, in the tool wrapper.
+- `flood_alerts` is still unverified: the live feed was empty, so its record shape is unknown and records are passed through capped by count and size.
+- EV connector status `0` is labelled "occupied" and `1` "available"; only 0 and 1 were observed live, other codes pass through as `status <code>`. This mapping follows the DataMall guide and should be re-checked if LTA changes it.
+- Live probing used the `DATAMALL_API_KEY` environment variable; the server itself reads `LTA_API_KEY`. No key or live response is stored in code, tests or fixtures (tests use synthetic data in the observed shapes).
+- Tests use FastMCP's in-memory `Client` with a fake `LTADataMall`; none call LTA. A stdio smoke test confirmed the console script starts and lists 14 tools.
+
+### Dependency floor and pins (2026-12-17)
+
+- `requirements.txt` pins bumped to clear 19 advisories (aiohttp 3.14.5, multidict 6.9.1, setuptools 84.1.0, yarl 1.25.1). The library floor in `pyproject.toml` was raised from `aiohttp >= 3.13.4` to `aiohttp >= 3.14.4` (the first fixed release), so a fresh `pip install ltasg` can no longer resolve a vulnerable aiohttp. Base install is still aiohttp only.

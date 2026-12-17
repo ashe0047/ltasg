@@ -5,7 +5,7 @@
 [![Python versions](https://img.shields.io/pypi/pyversions/ltasg.svg?logo=python)](https://pypi.org/project/ltasg/)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
-Async Python client for Singapore’s [LTA DataMall API](https://datamall.lta.gov.sg/), covering bus, train, taxi, traffic, and passenger-volume data.
+Async Python client for Singapore’s [LTA DataMall API](https://datamall.lta.gov.sg/), covering bus, train, taxi, traffic, and passenger-volume data. The same package also ships an optional [MCP server](#mcp-server) so AI assistants can query live Singapore transport data.
 
 ## Requirements
 
@@ -20,7 +20,7 @@ python -m pip install ltasg
 
 ## API key setup
 
-Request an API key from the [LTA DataMall portal](https://datamall.lta.gov.sg/). Keep the key private and provide it when creating a client. The library does not read or persist credentials automatically.
+Request an API key from the [LTA DataMall portal](https://datamall.lta.gov.sg/). Keep the key private and provide it when creating a client. The library does not read or persist credentials automatically. (Only the optional [MCP server](#mcp-server) reads `LTA_API_KEY` from the environment.)
 
 ## Usage
 
@@ -57,13 +57,71 @@ The client exposes the 30 upstream DataMall APIs implemented by this project. `S
 
 Some passenger-volume and traffic-flow APIs return a DataMall download link rather than the dataset itself. Refer to the method docstrings and the official guide for response details.
 
+## MCP server
+
+`ltasg` can also run as a [Model Context Protocol](https://modelcontextprotocol.io/) server, so assistants such as Claude can answer questions like “when is the next 63 at the stop opposite Parkway Parade?” or “are there taxis near me?”. It is built with [FastMCP](https://gofastmcp.com/) and is **optional**: `pip install ltasg` still installs only `aiohttp`.
+
+```sh
+python -m pip install 'ltasg[mcp]'
+export LTA_API_KEY=your-datamall-account-key
+ltasg-mcp                       # stdio (default), for local MCP clients
+```
+
+Example client configuration (Claude Desktop, Claude Code, Cursor, and similar):
+
+```json
+{
+  "mcpServers": {
+    "ltasg": {
+      "command": "ltasg-mcp",
+      "env": { "LTA_API_KEY": "your-datamall-account-key" }
+    }
+  }
+}
+```
+
+With [uv](https://docs.astral.sh/uv/) you can skip the install step: `"command": "uvx", "args": ["--from", "ltasg[mcp]", "ltasg-mcp"]`.
+
+`ltasg-mcp --transport http --host 127.0.0.1 --port 8000` serves over HTTP instead. The HTTP transport has no authentication, so keep it on localhost or put it behind your own authenticating proxy; anyone who can reach it can spend your DataMall quota.
+
+### Tools
+
+All tools are read-only and return trimmed results rather than raw DataMall payloads. Every result is also capped at about 20 KB; if a result is cut to fit, it includes `"truncated": true`.
+
+| Tool | What it answers |
+| --- | --- |
+| `bus_arrivals` | Minutes until the next three buses at a stop, with crowding and wheelchair access; one service or all of them |
+| `find_bus_stops` | Find a stop code by name/road, or by proximity to a coordinate |
+| `bus_service_info` | Operator, category, terminal stops and frequencies for a service |
+| `train_service_alerts` | Current MRT/LRT disruptions and shuttle/bus details |
+| `train_station_crowd` | Platform crowd level per station on a line, now or as a compact forecast timeline for the next few hours |
+| `train_lift_maintenance` | Lifts under maintenance, optionally for one station |
+| `taxis_nearby` | Taxi count around a point and the nearest few |
+| `taxi_stands_nearby` | Nearest taxi stands, with wheelchair accessibility |
+| `traffic_incidents` | Current accidents, breakdowns and roadworks |
+| `expressway_travel_times` | Segment travel times with per-direction totals |
+| `carpark_availability` | Available lots by name and/or distance |
+| `flood_alerts` | Active PUB flood alerts |
+| `bicycle_parking_nearby` | Bicycle parking near a point |
+| `ev_charging_points` | EV charging stations at a postal code: connectors by status, plug types, power and price |
+
+Not exposed: the large passenger-volume, geospatial and batch downloads (they return download links rather than answers), traffic speed bands, and the raw bulk bus-route/stop dumps. Use the Python SDK for those.
+
+### Behaviour worth knowing
+
+- One shared HTTP client (and session) serves every tool and is closed when the server stops.
+- The full bus-stop list (a dozen paginated calls) is fetched on first use of `find_bus_stops` and cached in memory for 24 hours.
+- Failures are reported as short messages, for example a rejected key (`401`/`403`), rate limiting (`429`), a timeout, or an unreachable network.
+- Coordinates outside Singapore and malformed stop or postal codes are rejected before any request is made.
+- If FastMCP is not installed, `ltasg-mcp` prints `pip install 'ltasg[mcp]'` instead of a traceback.
+
 ## Documentation
 
 The authoritative endpoint parameters and response schemas are in the [LTA DataMall API User Guide](https://datamall.lta.gov.sg/content/dam/datamall/datasets/LTA_DataMall_API_User_Guide.pdf?ref=public_apis).
 
 ## Troubleshooting
 
-- **401 or 403 responses:** verify that `LTA_API_KEY` is present, valid, and passed as `api_key`.
+- **401 or 403 responses:** verify that `LTA_API_KEY` is present, valid, and passed as `api_key` (for the MCP server, set it in the client's `env`).
 - **Empty results:** DataMall datasets can legitimately be empty; check the endpoint and query parameters against the official guide.
 - **Connection or timeout errors:** check network access and retry the request. Use one client context for a group of requests so the HTTP session is reused.
 - **Unexpected response shapes:** confirm the DataMall API version and inspect the raw endpoint documentation; upstream datasets can change independently of this package.

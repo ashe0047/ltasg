@@ -50,6 +50,28 @@ jobs:
       - name: Run pre-commit
         run: pre-commit run --all-files
 
+  mcp-smoke:
+    name: MCP smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - name: Build wheel
+        run: python -m pip install build && python -m build --wheel
+      - name: Install the built wheel with the mcp extra in a clean venv
+        run: |
+          python -m venv "$RUNNER_TEMP/smoke"
+          "$RUNNER_TEMP/smoke/bin/pip" install "$(ls dist/*.whl)[mcp]" pytest pytest-asyncio pytest-timeout
+      - name: Start ltasg-mcp over stdio and HTTP and list tools
+        # Runs the installed console script with a dummy key; no LTA calls are made.
+        # `-p no:cacheprovider` and `--rootdir` keep the source tree off sys.path.
+        run: |
+          cd "$RUNNER_TEMP"
+          "$RUNNER_TEMP/smoke/bin/python" -m pytest "$GITHUB_WORKSPACE/test/test_mcp_smoke.py" -v --timeout=90 --asyncio-mode=auto -p no:cacheprovider --rootdir="$RUNNER_TEMP"
+
   package:
     name: Package
     runs-on: ubuntu-latest
