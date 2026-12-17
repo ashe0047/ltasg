@@ -1,5 +1,6 @@
 """Tests for the optional MCP server. No network: the LTA client is faked."""
 
+import json
 import os
 import subprocess
 import sys
@@ -314,28 +315,81 @@ async def test_train_crowd_realtime_filters_station():
     assert data["stations"] == [{"station": "EW13", "crowd": "high", "as_of": "t0"}]
 
 
-async def test_train_crowd_forecast_flattened():
-    rows = [
+def _forecast_payload(stations: int = 1, level_for=lambda n, i: "l") -> list[dict]:
+    """Real PCDForecast shape: one day record, 48 half-hour intervals/station."""
+    day = "2026-01-01"
+    intervals = [
+        (f"{day}T{h:02d}:{m:02d}:00+08:00", i)
+        for i, (h, m) in enumerate((h, m) for h in range(24) for m in (0, 30))
+    ]
+    return [
         {
-            "Date": "2026-01-01",
+            "Date": f"{day}T00:00:00+08:00",
             "Stations": [
                 {
-                    "Station": "NS1",
+                    "Station": f"EW{n}",
                     "Interval": [
-                        {"Start": "08:00", "CrowdLevel": "m"},
-                        {"Start": "08:30", "CrowdLevel": "h"},
+                        {"Start": start, "CrowdLevel": level_for(n, i)}
+                        for start, i in intervals
                     ],
                 }
+                for n in range(1, stations + 1)
             ],
         }
     ]
+
+
+async def test_train_crowd_forecast_is_a_windowed_run_length_timeline():
+    # NOW is 12:00 UTC == 20:00 SGT. Levels by interval index: 40 == 20:00.
+    levels = {40: "l", 41: "l", 42: "m", 43: "m", 44: "h", 45: "h"}
+    rows = _forecast_payload(1, lambda n, i: levels.get(i, "l"))
     data, _ = await call(
-        {"PCDForecast": rows}, "train_station_crowd", train_line="NSL", forecast=True
+        {"PCDForecast": rows}, "train_station_crowd", train_line="EWL", forecast=True
     )
-    assert data["stations"][0]["intervals"] == [
-        {"start": "08:00", "crowd": "moderate"},
-        {"start": "08:30", "crowd": "high"},
-    ]
+    assert data["window_hours"] == 3
+    (st,) = data["stations"]
+    # default 3h window: 20:00-23:00; consecutive equal levels collapse to runs
+    assert st["timeline"] == [
+        {"from": "20:00", "crowd": "low"},
+        {"from": "21:00", "crowd": "moderate"},
+        {"from": "22:00", "crowd": "high"},
+    ]  # 23:00 onwards is outside the 3h window
+
+
+async def test_train_crowd_forecast_whole_line_is_bounded_by_size():
+    """Real payload is ~95 KB for a line (33 stations x 48 intervals)."""
+    rows = _forecast_payload(33, lambda n, i: "lmh"[(n + i) % 3])
+    raw_size = len(json.dumps(rows))
+    assert raw_size > 90_000  # guard: this fixture is as big as the real thing
+    for hours in (1, 3, 24):
+        data, _ = await call(
+            {"PCDForecast": rows},
+            "train_station_crowd",
+            train_line="EWL",
+            forecast=True,
+            hours=hours,
+        )
+        assert len(json.dumps(data)) <= srv.MAX_RESPONSE_BYTES, hours
+
+
+async def test_train_crowd_forecast_station_filter_and_hours_validation():
+    rows = _forecast_payload(3)
+    data, _ = await call(
+        {"PCDForecast": rows},
+        "train_station_crowd",
+        train_line="EWL",
+        forecast=True,
+        station="ew2",
+    )
+    assert [s["station"] for s in data["stations"]] == ["EW2"]
+    msg = await call_error(
+        {"PCDForecast": rows},
+        "train_station_crowd",
+        train_line="EWL",
+        forecast=True,
+        hours=99,
+    )
+    assert "hours" in msg
 
 
 async def test_train_crowd_rejects_unknown_line():
@@ -552,15 +606,106 @@ async def test_bicycle_parking_nearby():
     assert loc["sheltered"] is True and loc["rack_count"] == 10
 
 
-async def test_ev_charging_points_validates_postal_code():
+def _ev_station(connector_statuses: list[str]) -> dict:
+    """Real EVChargingPoints shape: charger -> plugTypes -> evIds."""
+    return {
+        "address": "2 ORCHARD TURN SINGAPORE 238801",
+        "name": "ION ORCHARD",
+        "longitude": 103.832032,
+        "latitude": 1.30398,
+        "locationId": "832032238801",
+        "status": "",
+        "chargingPoints": [
+            {
+                "status": st,
+                "operatingHours": "",
+                "operator": "EXAMPLE CHARGING PTE. LTD.",
+                "position": "L7 8",
+                "name": "ION ORCHARD",
+                "id": "",
+                "plugTypes": [
+                    {
+                        "plugType": "Type 2",
+                        "powerRating": "AC",
+                        "chargingSpeed": "22",
+                        "price": "0.7400",
+                        "priceType": "kWh",
+                        "evIds": [{"id": "", "evCpId": f"CP-{i}", "status": st}],
+                    }
+                ],
+            }
+            for i, st in enumerate(connector_statuses)
+        ],
+    }
+
+
+async def test_ev_charging_points_unwraps_and_summarises_nested_chargers():
+    payload = [{"evLocationsData": [_ev_station(["0", "1", "1"])]}]
     data, fake = await call(
-        {"EVChargingPoints": [{"name": "Stn"}]},
-        "ev_charging_points",
-        postal_code="238801",
+        {"EVChargingPoints": payload}, "ev_charging_points", postal_code="238801"
     )
     assert fake.calls == [("EVChargingPoints", {"PostalCode": "238801"})]
-    assert data["total"] == 1
+    assert data["total"] == 1  # one station, not one wrapper record
+    (st,) = data["stations"]
+    assert st["name"] == "ION ORCHARD" and st["connectors"] == 3
+    assert st["connector_status"] == {"occupied": 1, "available": 2}
+    assert st["plugs"] == [
+        {
+            "plug_type": "Type 2",
+            "power": "AC",
+            "speed_kw": "22",
+            "price": "0.7400",
+            "price_unit": "kWh",
+            "connectors": 3,
+        }
+    ]
+    assert "chargingPoints" not in str(data) and "evCpId" not in str(data)
+
+
+async def test_ev_charging_points_big_site_stays_small_and_empty_is_ok():
+    big = [{"evLocationsData": [_ev_station(["1"] * 200)]}]
+    data, _ = await call(
+        {"EVChargingPoints": big}, "ev_charging_points", postal_code="018956"
+    )
+    assert data["stations"][0]["connectors"] == 200
+    assert len(json.dumps(data)) < 1_000  # 200 chargers -> aggregates only
+
+    empty = [{"evLocationsData": []}]  # what LTA returns for an unknown code
+    data, _ = await call(
+        {"EVChargingPoints": empty}, "ev_charging_points", postal_code="999999"
+    )
+    assert data == {"total": 0, "stations": []}
     assert "6 digits" in await call_error({}, "ev_charging_points", postal_code="2388")
+
+
+# ----------------------------------------------------------------------
+# Size bounding
+# ----------------------------------------------------------------------
+
+
+def test_enforce_size_trims_largest_list_and_flags_truncation():
+    result = {
+        "total": 500,
+        "items": [{"m": "x" * 200} for _ in range(500)],
+        "tiny": [1],
+    }
+    out = srv.enforce_size(result, max_bytes=5_000)
+    assert len(json.dumps(out)) <= 5_000
+    assert out["truncated"] is True and out["tiny"] == [1] and out["total"] == 500
+    assert 0 < len(out["items"]) < 500
+    small = {"items": [1, 2, 3]}
+    assert srv.enforce_size(small) is small  # untouched, no flag
+
+
+async def test_wide_records_cannot_exceed_the_size_ceiling_despite_count_limit():
+    # 50 records (the max `limit`) with ~2 KB messages each = ~100 KB raw
+    rows = [
+        {"Type": "Accident", "Message": "x" * 2000, "Latitude": 1.3, "Longitude": 103.8}
+        for _ in range(60)
+    ]
+    data, _ = await call({"TrafficIncidents": rows}, "traffic_incidents", limit=50)
+    assert len(json.dumps(data)) <= srv.MAX_RESPONSE_BYTES
+    assert data["truncated"] is True and data["total"] == 60
 
 
 # ----------------------------------------------------------------------

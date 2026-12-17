@@ -86,7 +86,7 @@ With [uv](https://docs.astral.sh/uv/) you can skip the install step: `"command":
 
 ### Tools
 
-All tools are read-only and return trimmed, size-capped results rather than raw DataMall payloads.
+All tools are read-only and return trimmed results rather than raw DataMall payloads. Every result is also capped at about 20 KB; if a result is cut to fit, it includes `"truncated": true`.
 
 | Tool | What it answers |
 | --- | --- |
@@ -94,7 +94,7 @@ All tools are read-only and return trimmed, size-capped results rather than raw 
 | `find_bus_stops` | Find a stop code by name/road, or by proximity to a coordinate |
 | `bus_service_info` | Operator, category, terminal stops and frequencies for a service |
 | `train_service_alerts` | Current MRT/LRT disruptions and shuttle/bus details |
-| `train_station_crowd` | Platform crowd level per station on a line, now or forecast |
+| `train_station_crowd` | Platform crowd level per station on a line, now or as a compact forecast timeline for the next few hours |
 | `train_lift_maintenance` | Lifts under maintenance, optionally for one station |
 | `taxis_nearby` | Taxi count around a point and the nearest few |
 | `taxi_stands_nearby` | Nearest taxi stands, with wheelchair accessibility |
@@ -103,7 +103,7 @@ All tools are read-only and return trimmed, size-capped results rather than raw 
 | `carpark_availability` | Available lots by name and/or distance |
 | `flood_alerts` | Active PUB flood alerts |
 | `bicycle_parking_nearby` | Bicycle parking near a point |
-| `ev_charging_points` | EV charging stations at a postal code |
+| `ev_charging_points` | EV charging stations at a postal code: connectors by status, plug types, power and price |
 
 Not exposed: the large passenger-volume, geospatial and batch downloads (they return download links rather than answers), traffic speed bands, and the raw bulk bus-route/stop dumps. Use the Python SDK for those.
 

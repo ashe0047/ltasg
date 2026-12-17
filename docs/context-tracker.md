@@ -812,5 +812,8 @@ python3 -m unittest test.test.TestTrafficE2E -v  # verify 3 new E2E tests pass
 
 ### Verification caveats
 
-- Field names for `PCDForecast`, `FacilitiesMaintenance`, `EVChargingPoints` and `PubFloodAlerts` were written from the DataMall guide without a live key in this session; the trimming uses `.get()` and degrades to missing fields rather than raising, and the EV and flood tools return capped raw records. Check them against a real key before relying on their shape.
-- Tests use FastMCP's in-memory `Client` with a fake `LTADataMall`; none call LTA. A stdio smoke test against a dummy key confirmed the console script starts, lists 14 tools, and maps a real HTTP 401 to a clear error.
+- 2026-12-17 follow-up: `train_lift_maintenance`, `ev_charging_points` and `train_station_crowd` (both modes) were run against the live API and their handling corrected. `FacilitiesMaintenance` and `PCDRealTime` shapes were already right. `EVChargingPoints` is wrapped (`[{"evLocationsData": [station, ...]}]`) and nested (`chargingPoints` -> `plugTypes` -> `evIds`), so the tool now returns per-station aggregates. `PCDForecast` is ~95 KB per line (33 stations x 48 half-hour intervals), so the tool returns a run-length timeline for the next `hours` (default 3). Tool results are additionally capped at `MAX_RESPONSE_BYTES` (20 KB) by `enforce_size`, in the tool wrapper.
+- `flood_alerts` is still unverified: the live feed was empty, so its record shape is unknown and records are passed through capped by count and size.
+- EV connector status `0` is labelled "occupied" and `1` "available"; only 0 and 1 were observed live, other codes pass through as `status <code>`. This mapping follows the DataMall guide and should be re-checked if LTA changes it.
+- Live probing used the `DATAMALL_API_KEY` environment variable; the server itself reads `LTA_API_KEY`. No key or live response is stored in code, tests or fixtures (tests use synthetic data in the observed shapes).
+- Tests use FastMCP's in-memory `Client` with a fake `LTADataMall`; none call LTA. A stdio smoke test confirmed the console script starts and lists 14 tools.

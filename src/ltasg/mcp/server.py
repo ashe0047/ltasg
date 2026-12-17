@@ -19,13 +19,14 @@ Design notes:
 
 import argparse
 import asyncio
+import json
 import math
 import os
 import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from typing import Annotated, Any, Literal, cast
 
@@ -57,6 +58,12 @@ _BUS_LOAD = {
     "LSD": "limited standing",
 }
 _BUS_TYPE = {"SD": "single deck", "DD": "double deck", "BD": "bendy"}
+#: Hard ceiling for any tool result (UTF-8 JSON bytes). Keeps responses small
+#: enough for an LLM context regardless of how large upstream datasets grow.
+MAX_RESPONSE_BYTES = 20_000
+
+#: EV connector status codes observed from LTA (0 and 1); other codes pass through.
+_EV_STATUS = {"1": "available", "0": "occupied"}
 _LOT_TYPES = {"C": "car", "Y": "motorcycle", "H": "heavy vehicle"}
 
 
@@ -202,6 +209,111 @@ def trim_bus_arrivals(services: list[dict[str, Any]], now: datetime) -> list[dic
     return result
 
 
+def _json_size(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def enforce_size(result: dict[str, Any], max_bytes: int = MAX_RESPONSE_BYTES) -> dict:
+    """Shrink ``result`` below ``max_bytes`` by trimming its largest top-level list.
+
+    Count limits (``limit=``) are the first line of defence; this is the
+    backstop that bounds by *size*, so nested or wide records cannot blow up
+    a response. Adds ``truncated: true`` when anything was dropped.
+    """
+    if _json_size(result) <= max_bytes:
+        return result
+    out = dict(result)
+    out["truncated"] = True
+    while _json_size(out) > max_bytes:
+        candidates = [k for k, v in out.items() if isinstance(v, list) and v]
+        if not candidates:
+            break
+        k = max(candidates, key=lambda key: _json_size(out[key]))
+        out[k] = out[k][: len(out[k]) // 2]
+    return out
+
+
+def _hhmm(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).strftime("%H:%M")
+    except ValueError:
+        return iso
+
+
+def crowd_timeline(
+    intervals: list[dict[str, Any]], now: datetime, hours: int
+) -> list[dict[str, str]]:
+    """Intervals from the one covering ``now`` to ``hours`` ahead, as runs.
+
+    LTA returns 48 half-hour intervals per station for the whole day; consecutive
+    intervals with the same level are collapsed to ``{"from", "crowd"}``.
+    """
+    end = now + timedelta(hours=hours)
+    runs: list[dict[str, str]] = []
+    for i in intervals:
+        try:
+            start = datetime.fromisoformat(str(i.get("Start")))
+        except ValueError:
+            continue
+        if start.tzinfo is None or start + timedelta(minutes=30) <= now or start >= end:
+            continue
+        level = str(i.get("CrowdLevel", "")).lower()
+        crowd = _CROWD_LEVELS.get(level, level or "unknown")
+        if not runs or runs[-1]["crowd"] != crowd:
+            runs.append({"from": start.strftime("%H:%M"), "crowd": crowd})
+    return runs
+
+
+def summarize_ev_location(loc: dict[str, Any]) -> dict[str, Any]:
+    """One EV station: totals, per-status connector counts and plug/price groups.
+
+    LTA nests ``chargingPoints`` -> ``plugTypes`` -> ``evIds``; a busy site can
+    have dozens of connectors, so only aggregates are returned.
+    """
+    status_counts: dict[str, int] = {}
+    plugs: dict[tuple, int] = {}
+    operators: set[str] = set()
+    connectors = 0
+    for cp in loc.get("chargingPoints") or []:
+        if cp.get("operator"):
+            operators.add(cp["operator"])
+        for plug in cp.get("plugTypes") or []:
+            ev_ids = plug.get("evIds") or [{"status": cp.get("status")}]
+            key = (
+                plug.get("plugType"),
+                plug.get("powerRating"),
+                plug.get("chargingSpeed"),
+                plug.get("price"),
+                plug.get("priceType"),
+            )
+            plugs[key] = plugs.get(key, 0) + len(ev_ids)
+            for ev in ev_ids:
+                connectors += 1
+                raw = str(ev.get("status", "unknown"))
+                label = _EV_STATUS.get(raw, f"status {raw}")
+                status_counts[label] = status_counts.get(label, 0) + 1
+    return {
+        "name": loc.get("name"),
+        "address": loc.get("address"),
+        "lat": loc.get("latitude"),
+        "long": loc.get("longitude"),
+        "operators": sorted(operators),
+        "connectors": connectors,
+        "connector_status": status_counts,
+        "plugs": [
+            {
+                "plug_type": k[0],
+                "power": k[1],
+                "speed_kw": k[2],
+                "price": k[3],
+                "price_unit": k[4],
+                "connectors": n,
+            }
+            for k, n in plugs.items()
+        ],
+    }
+
+
 def _limit(limit: int, maximum: int = 50) -> int:
     return max(1, min(int(limit), maximum))
 
@@ -298,7 +410,8 @@ def build_server(client: Any | None = None) -> Any:
         @wraps(fn)
         async def guarded(*args: Any, **kwargs: Any):
             try:
-                return await fn(*args, **kwargs)
+                result = await fn(*args, **kwargs)
+                return enforce_size(result) if isinstance(result, dict) else result
             except InputError as exc:
                 raise ToolError(str(exc)) from exc
             except ToolError:
@@ -490,12 +603,15 @@ def build_server(client: Any | None = None) -> Any:
         forecast: Annotated[
             bool, Field(description="Forecast for later today instead of right now")
         ] = False,
+        hours: Annotated[
+            int, Field(ge=1, le=24, description="Forecast window from now, in hours")
+        ] = 3,
         station: Annotated[
             str | None, Field(description="Only this station code, e.g. 'EW13'")
         ] = None,
     ) -> dict:
         """Platform crowd level (low/moderate/high) per station on a line, now or
-        forecast."""
+        forecast. Forecasts cover the next `hours` as runs of "from HH:MM: level"."""
         a = app(ctx)
         want = station.strip().upper() if station else None
         if not forecast:
@@ -514,6 +630,7 @@ def build_server(client: Any | None = None) -> Any:
             return {"line": train_line, "forecast": False, "stations": stations}
 
         rows = await a.train.station_crowd_density_forecast(train_line)
+        now = _now()
         stations = []
         for day in rows:
             for st in day.get("Stations") or []:
@@ -522,19 +639,17 @@ def build_server(client: Any | None = None) -> Any:
                 stations.append(
                     {
                         "station": st.get("Station"),
-                        "intervals": [
-                            {
-                                "start": i.get("Start"),
-                                "crowd": _CROWD_LEVELS.get(
-                                    str(i.get("CrowdLevel", "")).lower(),
-                                    i.get("CrowdLevel"),
-                                ),
-                            }
-                            for i in st.get("Interval") or []
-                        ],
+                        "timeline": crowd_timeline(
+                            st.get("Interval") or [], now, hours
+                        ),
                     }
                 )
-        return {"line": train_line, "forecast": True, "stations": stations}
+        return {
+            "line": train_line,
+            "forecast": True,
+            "window_hours": hours,
+            "stations": stations,
+        }
 
     @tool
     async def train_lift_maintenance(
@@ -766,12 +881,20 @@ def build_server(client: Any | None = None) -> Any:
         postal_code: Annotated[str, Field(description="6-digit Singapore postal code")],
         limit: Limit = 10,
     ) -> dict:
-        """EV charging stations at a postal code (as returned by LTA, capped)."""
+        """EV charging stations at a postal code: connector counts by status
+        (available/occupied), plug types, power and price per site."""
         code = postal_code.strip()
         if not (code.isdigit() and len(code) == 6):
             raise InputError(f"postal_code must be 6 digits, got {postal_code!r}.")
         rows = await app(ctx).other.ev_charging_points(code)
-        return {"total": len(rows), "stations": rows[: _limit(limit)]}
+        # LTA wraps the stations: [{"evLocationsData": [station, ...]}]
+        locations = [
+            loc for r in rows for loc in (r.get("evLocationsData") or []) if loc
+        ]
+        return {
+            "total": len(locations),
+            "stations": [summarize_ev_location(x) for x in locations[: _limit(limit)]],
+        }
 
     return mcp
 
