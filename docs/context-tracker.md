@@ -856,3 +856,9 @@ Branch `claude/morning-commute-plan-departure`, stacked on PR #45; separate draf
 - `FastMCP(mask_error_details=True)`: unexpected exceptions reach callers as a generic error; known upstream failures still become clear `ToolError`s.
 - `AppState.arrivals` no longer reads `Bus.lta_api` or `LTA_SERVICES`: `Bus.arrival(code, "")` works because DataMall treats an empty `ServiceNo` as all services (checked live: same 11 services as omitting it). Duplicate time helpers now share `_parse_arrival`; stop-term splitting shares `_terms`.
 - Tests: +18 (stale/back-off, blank input, masking, radius, helpers, every `describe_error` branch). Mutation-checked: 1.5x radius, unmasked errors, no stale fallback.
+
+## Sigstore signing without third-party actions (2026-12-17)
+- `release-signing-artifacts: false` (#48) did not help: `sigstore/gh-action-sigstore-python` still references `softprops/action-gh-release`, so the Actions policy blocks the job at setup. The v1.1.1 release job failed the same way as v1.1.0.
+- `release.yml` now signs with `pip install 'sigstore == 4.6.0'` + `sigstore sign` and creates the release with `gh release create` (wheel, sdist, `.sigstore.json` bundles, generated notes). No `softprops`/`sigstore` action remains.
+- `workflow_dispatch` with a `tag` input signs the exact files already on PyPI for that version (sha256-checked against PyPI's JSON) instead of rebuilding; build, TestPyPI and PyPI jobs are push-only so a dispatch cannot publish anything.
+- Signatures are keyless: verify with `sigstore verify identity --cert-identity https://github.com/ashe0047/ltasg/.github/workflows/release.yml@<ref> --cert-oidc-issuer https://token.actions.githubusercontent.com <file>` where `<ref>` is `refs/tags/vX.Y.Z` for the tag-push path and `refs/heads/main` for a dispatch.
