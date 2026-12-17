@@ -34,18 +34,18 @@ mcp = [
   "fastmcp >= 4.2, < 5",
 ]
 dev = [
-  "build >= 1.2",
+  "build >= 1.5.0",
   "fastmcp >= 4.2, < 5",
-  "mypy >= 1.15",
+  "mypy >= 2.3.0",
   "pip-audit >= 2.7",
   "pre-commit >= 4.0",
-  "pytest >= 8.3",
+  "pytest >= 9.1.1",
   "pytest-asyncio >= 0.24",
   "pytest-timeout >= 2.3",
   "python-dotenv >= 1.2",
   "python-semantic-release == 10.6.1",
   "ruff == 0.15.21",
-  "twine >= 6.1",
+  "twine >= 7.0.0",
 ]
 
 [project.scripts]

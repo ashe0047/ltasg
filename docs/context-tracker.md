@@ -843,3 +843,8 @@ Branch `claude/morning-commute-plan-departure`, stacked on PR #45; separate draf
 
 ## semantic-release build step (2026-12-17)
 - `semantic-release.yml` ran `python -m build` (via `build_command`) without `build` installed. Earlier runs never had a releasable commit, so the failure was latent until the MCP merges. Fixed by installing `build >= 1.2` in that job.
+
+## Release workflow findings (2026-12-17)
+- The v1.1.0 GitHub Release job failed at setup: `sigstore/gh-action-sigstore-python` defaults to `release-signing-artifacts: true`, which uses `softprops/action-gh-release`, and the repo's Actions policy only allows GitHub-owned or verified actions. The workflow already creates the release and uploads `*.sigstore.json` with `gh`, so the sigstore step now sets `release-signing-artifacts: false`.
+- TestPyPI "missing" 1.1.0 was index lag: the main-branch run uploaded it, and `skip-existing: true` correctly skipped 1.0.0 on the earlier merges. The package appeared in the JSON API a few minutes later.
+- Open dependabot PRs were folded into one `chore(deps)` commit; `chore`/`ci` commits do not trigger a version bump.
