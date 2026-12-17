@@ -1,5 +1,6 @@
 """Tests for the optional MCP server. No network: the LTA client is faked."""
 
+import asyncio
 import json
 import os
 import subprocess
@@ -123,6 +124,7 @@ EXPECTED_TOOLS = {
     "flood_alerts",
     "bicycle_parking_nearby",
     "ev_charging_points",
+    "plan_departure",
 }
 
 
@@ -804,10 +806,481 @@ def test_main_runs_stdio_by_default_and_http_on_request(monkeypatch):
             runs.append((a, kw))
 
     monkeypatch.setenv(srv.API_KEY_ENV_VAR, "test-key")
-    monkeypatch.setattr(srv, "build_server", lambda client=None: Spy())
+    monkeypatch.delenv(srv.TOKEN_ENV_VAR, raising=False)
+    monkeypatch.setattr(srv, "build_server", lambda client=None, **kw: Spy())
 
     srv.main([])
-    srv.main(["--transport", "http", "--host", "0.0.0.0", "--port", "9000"])
+    srv.main(["--transport", "http", "--host", "127.0.0.1", "--port", "9000"])
 
     assert runs[0] == ((), {"show_banner": False})
-    assert runs[1] == ((), {"transport": "http", "host": "0.0.0.0", "port": 9000})
+    assert runs[1] == ((), {"transport": "http", "host": "127.0.0.1", "port": 9000})
+
+
+# ----------------------------------------------------------------------
+# HTTP authentication
+# ----------------------------------------------------------------------
+
+GOOD_TOKEN = "t" * 24  # synthetic; never a real credential
+
+
+@pytest.mark.parametrize(
+    "host,expected",
+    [
+        ("127.0.0.1", True),
+        ("127.5.5.5", True),
+        ("::1", True),
+        ("[::1]", True),
+        ("localhost", True),
+        ("LOCALHOST", True),
+        ("0.0.0.0", False),
+        ("192.168.1.10", False),
+        ("::", False),
+        ("example.com", False),
+    ],
+)
+def test_is_loopback_host(host, expected):
+    assert srv.is_loopback_host(host) is expected
+
+
+def _main_with(monkeypatch, argv, token=None):
+    built: dict = {}
+
+    class Spy:
+        def run(self, *a, **kw):
+            built["run"] = kw
+
+    def fake_build(client=None, **kw):
+        built["build"] = kw
+        return Spy()
+
+    monkeypatch.setenv(srv.API_KEY_ENV_VAR, "test-key")
+    if token is None:
+        monkeypatch.delenv(srv.TOKEN_ENV_VAR, raising=False)
+    else:
+        monkeypatch.setenv(srv.TOKEN_ENV_VAR, token)
+    monkeypatch.setattr(srv, "build_server", fake_build)
+    srv.main(argv)
+    return built
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "192.168.1.10", "::", "example.com"])
+def test_http_off_loopback_without_token_refuses_to_start(monkeypatch, capsys, host):
+    with pytest.raises(SystemExit) as exc:
+        _main_with(monkeypatch, ["--transport", "http", "--host", host])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert srv.TOKEN_ENV_VAR in err and "non-loopback" in err
+
+
+def test_http_short_token_is_rejected(monkeypatch, capsys):
+    with pytest.raises(SystemExit) as exc:
+        _main_with(monkeypatch, ["--transport", "http"], token="short")
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "at least" in err and "short" not in err.replace("must be at least", "")
+
+
+def test_http_off_loopback_with_token_starts_and_passes_token(monkeypatch):
+    built = _main_with(
+        monkeypatch, ["--transport", "http", "--host", "0.0.0.0"], token=GOOD_TOKEN
+    )
+    assert built["build"] == {"auth_token": GOOD_TOKEN}
+    assert built["run"]["host"] == "0.0.0.0"
+
+
+def test_http_on_loopback_needs_no_token_but_uses_one_if_set(monkeypatch):
+    assert _main_with(monkeypatch, ["--transport", "http"])["build"] == {
+        "auth_token": None
+    }
+    built = _main_with(monkeypatch, ["--transport", "http"], token=GOOD_TOKEN)
+    assert built["build"] == {"auth_token": GOOD_TOKEN}
+
+
+def test_stdio_never_uses_the_http_token(monkeypatch):
+    built = _main_with(monkeypatch, [], token=GOOD_TOKEN)
+    assert built["build"] == {"auth_token": None}
+
+
+async def test_bearer_verifier_accepts_only_the_exact_token():
+    verifier = srv._bearer_verifier(GOOD_TOKEN)
+    assert await verifier.verify_token(GOOD_TOKEN) is not None
+    for bad in ("", "x", GOOD_TOKEN[:-1], GOOD_TOKEN + "x", GOOD_TOKEN.upper()):
+        assert await verifier.verify_token(bad) is None
+
+
+# ----------------------------------------------------------------------
+# Server identity and advertised capabilities
+# ----------------------------------------------------------------------
+
+
+async def test_server_reports_ltasg_version_not_fastmcps():
+    import ltasg
+
+    async with Client(srv.build_server(FakeClient())) as c:
+        assert c.server_info.name == "ltasg"
+        assert c.server_info.version == ltasg.__version__
+
+
+async def test_advertises_only_capabilities_it_uses():
+    async with Client(srv.build_server(FakeClient())) as c:
+        caps = c.server_capabilities
+    assert caps.tools is not None and caps.tools.list_changed is False
+    assert caps.prompts is not None and caps.prompts.list_changed is False
+    assert caps.resources is None  # no resources, so no subscribe/list_changed
+    assert caps.logging is None  # no log messages are ever emitted
+
+
+# ----------------------------------------------------------------------
+# plan_departure: pure planning logic (frozen clock: 20:00 SGT)
+# ----------------------------------------------------------------------
+
+SGT = srv.SGT
+NOW_SGT = NOW.astimezone(SGT)  # 2026-01-01 20:00 SGT
+
+
+def _bus(hhmm: str | None, load="SEA", feature="WAB", type_="DD", offset="+08:00"):
+    if hhmm is None:
+        return {"EstimatedArrival": ""}
+    return {
+        "EstimatedArrival": f"2026-01-01T{hhmm}:00{offset}",
+        "Load": load,
+        "Feature": feature,
+        "Type": type_,
+    }
+
+
+def _svc(no, *etas, **kw):
+    slots = ("NextBus", "NextBus2", "NextBus3")
+    rec = {"ServiceNo": no, "Operator": "SBST"}
+    for slot, eta in zip(slots, list(etas) + [None] * 3, strict=False):
+        rec[slot] = _bus(eta, **kw)
+    return rec
+
+
+ARRIVALS = [
+    _svc("190", "20:12", "20:24", "20:36"),
+    _svc("63", "20:15", "20:27", "20:41", load="SDA", feature=""),
+]
+
+
+def plan(arrivals=ARRIVALS, walk=5, rf=None, rt=None, wanted=None):
+    return srv.build_departure_plan(arrivals, NOW_SGT, walk, rf, rt, wanted)
+
+
+def at(hhmm: str):
+    return srv.parse_sgt_time(hhmm, NOW_SGT)
+
+
+def test_plan_sorted_by_leave_by_with_all_times_in_sgt():
+    p = plan()
+    got = [(o["service"], o["arrival"], o["leave_by"]) for o in p["options"]]
+    assert got[:3] == [
+        ("190", "20:12", "20:07"),
+        ("63", "20:15", "20:10"),
+        ("190", "20:24", "20:19"),
+    ]
+    first = p["options"][0]
+    assert first["leave_in_minutes"] == 7 and first["arrives_in_minutes"] == 12
+    assert first["leave_by_at"] == "2026-01-01T20:07:00+08:00"
+    assert first["load"] == "seats available" and first["wheelchair_accessible"]
+    assert p["options"][1]["wheelchair_accessible"] is False
+    assert p["recommendation"] == (
+        "190 at 20:12 - leave by 20:07 (in 7 min). Next: 190 at 20:24 (leave by 20:19)."
+    )
+
+
+def test_plan_converts_non_sgt_arrival_timestamps():
+    utc = [_svc("190", "12:12", offset="+00:00")]  # 12:12 UTC == 20:12 SGT
+    (opt,) = plan(utc)["options"]
+    assert opt["arrival"] == "20:12" and opt["leave_by"] == "20:07"
+
+
+def test_plan_walk_time_removes_buses_you_cannot_make():
+    p = plan(walk=15)  # 190@20:12 -> leave 19:57, already gone; 63@20:15 -> 20:00 ok
+    assert [o["service"] for o in p["options"]][:2] == ["63", "190"]
+    assert p["options"][0]["leave_by"] == "20:00"
+    assert p["options"][0]["leave_in_minutes"] == 0
+    assert p["recommendation"].startswith("63 at 20:15 - leave now")
+
+
+def test_plan_ready_from_skips_earlier_buses():
+    p = plan(rf=at("20:10"))
+    assert [(o["service"], o["leave_by"]) for o in p["options"]][0] == ("63", "20:10")
+
+
+def test_plan_ready_to_excludes_later_departures():
+    p = plan(rt=at("20:15"))
+    assert {o["leave_by"] for o in p["options"]} <= {"20:07", "20:10"}
+    assert len(p["options"]) == 2
+
+
+def test_plan_window_beyond_three_buses_is_flagged_not_guessed():
+    p = plan(rt=at("21:00"))
+    notes = " ".join(p["notes"])
+    assert "Service 190" in notes and "Service 63" in notes
+    assert "only reports the next 3 buses" in notes and "20:31" in notes
+    assert "cannot be predicted" in notes
+
+
+def test_plan_nothing_catchable_in_the_future_window():
+    p = plan(rf=at("21:00"))
+    assert p["options"] == []
+    assert p["recommendation"] == "No catchable bus is known for leaving from 21:00."
+    assert any("cannot be predicted" in n for n in p["notes"])
+
+
+def test_plan_window_inside_the_data_has_no_coverage_note():
+    assert plan(rf=at("20:05"), rt=at("20:25"))["notes"] == []
+
+
+def test_plan_fewer_than_three_buses_is_not_flagged_as_data_limit():
+    p = plan([_svc("190", "20:12")], rt=at("21:00"))
+    assert p["notes"] == [] and len(p["options"]) == 1
+
+
+def test_plan_service_filter_and_missing_service_note():
+    p = plan(wanted=srv.split_services(["63", "999"]))
+    assert {o["service"] for o in p["options"]} == {"63"}
+    assert any("Service 999 has no buses" in n for n in p["notes"])
+
+
+def test_plan_caps_options_and_says_so():
+    many = [_svc(str(n), "20:30", "20:31", "20:32") for n in range(100, 106)]
+    p = plan(many)
+    assert len(p["options"]) == srv.PLAN_MAX_OPTIONS
+    assert any("Showing the first 8 of 18" in n for n in p["notes"])
+
+
+def test_plan_limited_standing_is_mentioned():
+    p = plan([_svc("190", "20:12", load="LSD")])
+    assert "limited standing" in p["recommendation"]
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [("08:05", (8, 5)), ("8:05", (8, 5)), ("0805", (8, 5)), ("23:59", (23, 59))],
+)
+def test_parse_sgt_time_formats(text, expected):
+    morning = datetime(2026, 1, 1, 6, 0, tzinfo=SGT)
+    got = srv.parse_sgt_time(text, morning)
+    assert (got.hour, got.minute) == expected and got.tzinfo == SGT
+
+
+def test_parse_sgt_time_iso_and_rollover_and_errors():
+    assert srv.parse_sgt_time("2026-01-01T08:30:00", NOW_SGT).hour == 8  # naive = SGT
+    assert srv.parse_sgt_time("2026-01-01T00:30:00+00:00", NOW_SGT).hour == 8
+    late = datetime(2026, 1, 1, 23, 50, tzinfo=SGT)
+    assert srv.parse_sgt_time("06:30", late).day == 2  # tomorrow morning
+    soon_past = datetime(2026, 1, 1, 6, 40, tzinfo=SGT)
+    assert srv.parse_sgt_time("06:30", soon_past).day == 1  # just passed: today
+    for bad in ("25:00", "8:75", "soon", ""):
+        with pytest.raises(srv.InputError):
+            srv.parse_sgt_time(bad, NOW_SGT)
+
+
+def test_train_status_line_variants():
+    assert srv.train_status_line({"Status": 1}) == "Trains running normally."
+    line = srv.train_status_line(
+        {
+            "Status": 2,
+            "AffectedSegments": [{"Line": "EWL", "Stations": "EW21,EW22"}],
+            "Message": [{"Content": "Delay of 20 min"}],
+        }
+    )
+    assert line == "Train disruption - EWL: EW21,EW22. Delay of 20 min"
+    assert "unavailable (HTTP 503" in srv.train_status_line(None, "HTTP 503 ...")
+    long = srv.train_status_line({"Status": 2, "Message": [{"Content": "x" * 500}]})
+    assert len(long) <= 240 and long.endswith("...")
+
+
+# ----------------------------------------------------------------------
+# plan_departure: the tool end to end
+# ----------------------------------------------------------------------
+
+PLAN_ROUTES = {
+    "v3/BusArrival": ARRIVALS,
+    "TrainServiceAlerts": {"Status": 1},
+    "BusStops": STOPS,
+}
+
+
+async def test_plan_departure_by_code_is_stateless_and_complete():
+    data, fake = await call(
+        PLAN_ROUTES, "plan_departure", bus_stop="83139", walk_minutes=5
+    )
+    assert ("v3/BusArrival", {"BusStopCode": "83139"}) in fake.calls
+    assert not any(e == "BusStops" for e, _ in fake.calls)  # code needs no lookup
+    assert data["as_of"] == "20:00" and data["timezone"] == "Asia/Singapore"
+    assert data["stop"]["code"] == "83139" and data["walk_minutes"] == 5
+    assert data["window"] == {"ready_from": "20:00", "ready_to": None}
+    assert data["recommendation"].startswith("190 at 20:12 - leave by 20:07")
+    assert data["train_status"] == "Trains running normally."
+    assert len(data["options"]) == 6 and data["notes"] == []
+
+
+async def test_plan_departure_resolves_a_unique_stop_name():
+    data, _ = await call(
+        PLAN_ROUTES, "plan_departure", bus_stop="parkway parade", walk_minutes=3
+    )
+    assert data["stop"] == {
+        "code": "83139",
+        "name": "Opp Parkway Parade",
+        "road": "Marine Parade Rd",
+    }
+
+
+async def test_plan_departure_ambiguous_name_lists_codes_and_does_not_guess():
+    msg = await call_error(
+        PLAN_ROUTES, "plan_departure", bus_stop="victoria", walk_minutes=3
+    )
+    assert "will not guess" in msg and "01012" in msg and "01013" in msg
+
+
+async def test_plan_departure_unknown_name_and_leading_zero_code():
+    assert "No bus stop matches" in await call_error(
+        PLAN_ROUTES, "plan_departure", bus_stop="atlantis", walk_minutes=3
+    )
+    _, fake = await call(
+        PLAN_ROUTES, "plan_departure", bus_stop="01012", walk_minutes=3
+    )
+    assert ("v3/BusArrival", {"BusStopCode": "01012"}) in fake.calls
+
+
+async def test_plan_departure_service_filter_accepts_comma_strings():
+    data, _ = await call(
+        PLAN_ROUTES,
+        "plan_departure",
+        bus_stop="83139",
+        walk_minutes=5,
+        services=["190, 999"],
+    )
+    assert {o["service"] for o in data["options"]} == {"190"}
+    assert any("Service 999" in n for n in data["notes"])
+
+
+async def test_plan_departure_ready_window_flags_data_limit():
+    data, _ = await call(
+        PLAN_ROUTES,
+        "plan_departure",
+        bus_stop="83139",
+        walk_minutes=5,
+        ready_from="20:05",
+        ready_to="21:00",
+    )
+    assert data["window"] == {"ready_from": "20:05", "ready_to": "21:00"}
+    assert any("cannot be predicted" in n for n in data["notes"])
+
+
+async def test_plan_departure_survives_train_feed_failure():
+    routes = {**PLAN_ROUTES, "TrainServiceAlerts": LTADataMallHTTPError("TSA", 503)}
+    data, _ = await call(routes, "plan_departure", bus_stop="83139", walk_minutes=5)
+    assert data["options"] and "Train status unavailable" in data["train_status"]
+
+
+async def test_plan_departure_bus_failure_is_a_clear_error():
+    routes = {**PLAN_ROUTES, "v3/BusArrival": LTADataMallHTTPError("BA", 403)}
+    msg = await call_error(routes, "plan_departure", bus_stop="83139", walk_minutes=5)
+    assert "API key" in msg
+
+
+@pytest.mark.parametrize(
+    "args,fragment",
+    [
+        ({"ready_to": "19:00"}, "already passed"),
+        ({"ready_from": "20:30", "ready_to": "20:20"}, "earlier than ready_from"),
+        ({"ready_from": "tomorrow-ish"}, "Could not read time"),
+        ({"ready_from": "25:00"}, "valid 24-hour"),
+        ({"walk_minutes": -1}, "walk_minutes"),
+        ({"walk_minutes": 500}, "walk_minutes"),
+        ({"bus_stop": "   "}, "5-digit"),
+    ],
+)
+async def test_plan_departure_rejects_bad_input_before_any_upstream_call(
+    args, fragment
+):
+    fake = FakeClient(PLAN_ROUTES)
+    full = {"bus_stop": "83139", "walk_minutes": 5, **args}
+    async with Client(srv.build_server(fake)) as c:
+        with pytest.raises(ToolError, match=fragment):
+            await c.call_tool("plan_departure", full)
+    assert fake.calls == []
+
+
+# ----------------------------------------------------------------------
+# Prompt
+# ----------------------------------------------------------------------
+
+
+async def test_morning_commute_prompt_is_advertised_and_templated():
+    async with Client(srv.build_server(FakeClient())) as c:
+        prompts = await c.list_prompts()
+        assert [p.name for p in prompts] == ["morning_commute"]
+        got = await c.get_prompt(
+            "morning_commute",
+            {
+                "bus_stop": "83139",
+                "walk_minutes": "6",
+                "services": "190, 63",
+                "ready_to": "08:15",
+            },
+        )
+    text = got.messages[0].content.text
+    assert (
+        "plan_departure(bus_stop='83139', walk_minutes=6, services=['190', '63']"
+        in text
+    )
+    assert "ready_to='08:15'" in text
+    for must in (
+        "leave_by_at",
+        "recommendation",
+        "train_status",
+        "notes",
+        "HEADS-UP",
+        "LEAVE NOW",
+    ):
+        assert must in text
+    assert "Do not poll" in text and "Never invent timings" in text
+
+
+# ----------------------------------------------------------------------
+# Progress on the slow first bus-stop load
+# ----------------------------------------------------------------------
+
+
+class SlowStops(FakeClient):
+    async def fetch(self, endpoint, query_params=None, records_key="value"):
+        if endpoint == "BusStops":
+            await asyncio.sleep(0.05)
+        return await super().fetch(endpoint, query_params, records_key)
+
+
+async def test_cold_bus_stop_load_reports_progress_and_warm_does_not():
+    events: list[tuple] = []
+
+    async def on_progress(progress, total, message):
+        events.append((progress, total, message))
+
+    async with Client(
+        srv.build_server(SlowStops({"BusStops": STOPS})), progress_handler=on_progress
+    ) as c:
+        await c.call_tool("find_bus_stops", {"query": "victoria"})
+        cold = list(events)
+        await c.call_tool("find_bus_stops", {"query": "parkway"})
+    assert cold and "bus stop list" in cold[0][2] and cold[0][1] is None
+    progress_values = [e[0] for e in cold]
+    assert progress_values == sorted(set(progress_values))  # strictly increasing
+    assert events == cold  # warm cache: no further progress
+
+
+async def test_plan_departure_by_name_also_reports_progress_when_cold():
+    events: list[tuple] = []
+
+    async def on_progress(progress, total, message):
+        events.append(message)
+
+    routes = {**PLAN_ROUTES}
+    async with Client(
+        srv.build_server(SlowStops(routes)), progress_handler=on_progress
+    ) as c:
+        await c.call_tool("plan_departure", {"bus_stop": "parkway", "walk_minutes": 3})
+    assert events and "bus stop list" in events[0]

@@ -104,13 +104,45 @@ All tools are read-only and return trimmed results rather than raw DataMall payl
 | `flood_alerts` | Active PUB flood alerts |
 | `bicycle_parking_nearby` | Bicycle parking near a point |
 | `ev_charging_points` | EV charging stations at a postal code: connectors by status, plug types, power and price |
+| `plan_departure` | Which bus to catch and when to leave: catchable buses with leave-by time, load and wheelchair access, a one-line recommendation and a train status line |
 
 Not exposed: the large passenger-volume, geospatial and batch downloads (they return download links rather than answers), traffic speed bands, and the raw bulk bus-route/stop dumps. Use the Python SDK for those.
+
+### Morning commute
+
+`plan_departure` answers “which bus should I take, and when do I need to leave?” without opening a transport app. It is stateless, so the caller supplies the stop, walking time and services each time:
+
+```text
+plan_departure(bus_stop="92049", walk_minutes=4, services=["47", "196"],
+               ready_from="08:05", ready_to="08:20")
+```
+
+- `bus_stop` is a 5-digit code or a stop name (a name that matches several stops is refused with the candidate codes, never guessed).
+- `leave_by` is the bus's arrival minus `walk_minutes`. Buses you can no longer make are dropped; the rest are sorted by `leave_by`, with minutes until you must leave, load and wheelchair access.
+- `ready_from` / `ready_to` are Singapore-time `HH:MM` (default: now, no upper limit). All times in the result are Singapore time, so the caller never converts anything.
+- DataMall reports only the next three buses per service (roughly 30 minutes). If your window reaches past that, `notes` says so instead of guessing; check again closer to the time.
+
+The `morning_commute` prompt tells an assistant how to use it: send a heads-up with the recommendation and train status, set one reminder at `leave_by_at`, then re-check and send “leave now” (arrivals shift by a few minutes). Scheduling and messaging belong to the assistant; ltasg only does the bus maths.
+
+### Securing the HTTP transport
+
+stdio needs no authentication. For `--transport http`:
+
+- On a loopback host (`127.0.0.1`, `::1`, `localhost`) a token is optional.
+- On any other host the server **refuses to start** unless `LTASG_MCP_TOKEN` is set (at least 16 characters). Clients must send `Authorization: Bearer <token>`; anything else gets `401`.
+
+```sh
+export LTASG_MCP_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+ltasg-mcp --transport http --host 0.0.0.0 --port 8000
+```
+
+A static bearer token suits a private deployment where you control the client. It is not OAuth, and it is not enough for a hosted connector in a consumer chat app (those expect the MCP authorization flow). Terminate TLS in front of it; the token is otherwise sent in clear text.
 
 ### Behaviour worth knowing
 
 - One shared HTTP client (and session) serves every tool and is closed when the server stops.
-- The full bus-stop list (a dozen paginated calls) is fetched on first use of `find_bus_stops` and cached in memory for 24 hours.
+- The full bus-stop list (a dozen paginated calls) is fetched on first use of `find_bus_stops` (or `plan_departure` by name) and cached in memory for 24 hours. That first call sends progress notifications every two seconds if the client asked for them.
+- The server advertises only what it uses: tools and one prompt, no resources, no list-changed events, no log messages.
 - Failures are reported as short messages, for example a rejected key (`401`/`403`), rate limiting (`429`), a timeout, or an unreachable network.
 - Coordinates outside Singapore and malformed stop or postal codes are rejected before any request is made.
 - If FastMCP is not installed, `ltasg-mcp` prints `pip install 'ltasg[mcp]'` instead of a traceback.

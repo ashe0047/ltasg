@@ -821,3 +821,22 @@ python3 -m unittest test.test.TestTrafficE2E -v  # verify 3 new E2E tests pass
 ### Dependency floor and pins (2026-12-17)
 
 - `requirements.txt` pins bumped to clear 19 advisories (aiohttp 3.14.5, multidict 6.9.1, setuptools 84.1.0, yarl 1.25.1). The library floor in `pyproject.toml` was raised from `aiohttp >= 3.13.4` to `aiohttp >= 3.14.4` (the first fixed release), so a fresh `pip install ltasg` can no longer resolve a vulnerable aiohttp. Base install is still aiohttp only.
+
+## — Morning-commute MCP capabilities (2026-12-17) —
+
+Branch `claude/morning-commute-plan-departure`, stacked on PR #45; separate draft PR.
+
+### Decisions
+
+- `plan_departure(bus_stop, walk_minutes, services?, ready_from?, ready_to?)` is stateless and does all time maths in Singapore time (a fixed UTC+8 `timezone`, so no tzdata dependency). Scheduling and messaging are deliberately left to the caller (the assistant), per the owner's request. The `morning_commute` prompt documents the intended heads-up / leave-now flow.
+- Catchable means `leave_by = arrival - walk >= max(now, ready_from)`; with `ready_to`, later departures are excluded. DataMall gives at most 3 buses per service. When a service returns exactly 3 and the window extends past its third bus, a note says so rather than guessing. Fewer than 3 is not flagged because it cannot be told apart from end of service.
+- A stop name that matches several stops is refused with candidate codes (never guessed). A 5-digit code needs no stop-list load.
+- Train status is best effort: a feed failure becomes "Train status unavailable" instead of failing the bus answer.
+- HTTP auth: static bearer token from `LTASG_MCP_TOKEN` (min 16 chars), constant-time compare, required off loopback (refuses to start otherwise). FastMCP's `StaticTokenVerifier` is dev/test only, hence a small own verifier. NOT OAuth. A hosted/remote connector in a consumer chat app will likely need the MCP authorization flow (OAuth 2.1); that is not built and should be verified against the current connector docs when needed.
+- Server now reports ltasg's own version. FastMCP derives capabilities on 2026-07-28 from `subscriptions/listen` being served and always declares resources and logging, with no public switch; `_advertise_only_what_is_used` wraps the low-level `get_capabilities` (private attribute `_mcp_server`). A test pins the result, so a FastMCP change will fail loudly rather than drift. If that attribute disappears the wrapper does nothing and FastMCP's defaults apply.
+- Progress: coarse heartbeat (every 2 s, indeterminate total) around the first bus-stop load. Per-page progress would need SDK changes (pagination is inside `LTADataMall.fetch`), which was out of scope.
+
+### Verification
+
+- Unit/fixture tests cover the planner, time parsing, stop resolution, errors, prompt, capabilities, progress and auth (mutation-checked). The smoke test now covers HTTP with a token: 401 for a missing/wrong token, success with the right one, and a refusal to start off loopback without a token.
+- Live (DataMall key in the environment, not stored anywhere): plan_departure by code and by name, a window beyond the 3-bus horizon, and cold-load progress events were exercised against real data.

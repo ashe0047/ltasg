@@ -19,19 +19,24 @@ Design notes:
 
 import argparse
 import asyncio
+import contextlib
+import hmac
+import ipaddress
 import json
 import math
 import os
+import re
 import sys
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from functools import wraps
 from typing import Annotated, Any, Literal, cast
 
 from aiohttp import ClientError
 
+from ltasg import __version__
 from ltasg.api import LTADataMall, LTADataMallHTTPError
 from ltasg.constants import DEFAULT_BASE_URL, LTA_SERVICES, TransportType
 from ltasg.other import Other
@@ -50,6 +55,17 @@ INSTALL_HINT = (
 BUS_STOPS_TTL_SECONDS = 24 * 60 * 60
 
 TRAIN_LINES = ("EWL", "NSL", "NEL", "CCL", "DTL", "TEL", "CGL", "BPL", "SLRT", "PLRT")
+
+#: Optional bearer token for the HTTP transport (required off loopback).
+TOKEN_ENV_VAR = "LTASG_MCP_TOKEN"
+MIN_TOKEN_LENGTH = 16
+
+#: Singapore has no DST, so a fixed offset avoids a tzdata dependency.
+SGT = timezone(timedelta(hours=8), "SGT")
+#: DataMall reports at most this many upcoming buses per service.
+_BUS_SLOTS = ("NextBus", "NextBus2", "NextBus3")
+PLAN_MAX_OPTIONS = 8
+_TIME_RE = re.compile(r"^(\d{1,2}):?(\d{2})$")
 
 _CROWD_LEVELS = {"l": "low", "m": "moderate", "h": "high"}
 _BUS_LOAD = {
@@ -314,6 +330,223 @@ def summarize_ev_location(loc: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def is_loopback_host(host: str) -> bool:
+    """True for ``localhost`` and loopback IPs (127.0.0.0/8, ::1)."""
+    h = host.strip().lower().strip("[]")
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _stop_matches(stop: dict[str, Any], terms: Sequence[str]) -> bool:
+    hay = (
+        f"{stop.get('BusStopCode', '')} {stop.get('Description', '')} "
+        f"{stop.get('RoadName', '')}"
+    ).casefold()
+    return all(t in hay for t in terms)
+
+
+def match_stops_by_text(stops: Sequence[dict[str, Any]], query: str) -> list[dict]:
+    """Stops whose code/name/road contain every word of ``query``, best first."""
+    terms = query.casefold().split()
+    found = [s for s in stops if _stop_matches(s, terms)]
+    q = query.casefold()
+    found.sort(
+        key=lambda s: (
+            s.get("BusStopCode") != query.strip(),
+            not str(s.get("Description", "")).casefold().startswith(q),
+        )
+    )
+    return found
+
+
+def now_sgt() -> datetime:
+    return _now().astimezone(SGT)
+
+
+def _clock(dt: datetime) -> str:
+    return dt.astimezone(SGT).strftime("%H:%M")
+
+
+def parse_sgt_time(text: str, now: datetime) -> datetime:
+    """Parse ``HH:MM`` (today, Singapore time) or an ISO-8601 datetime."""
+    raw = text.strip()
+    m = _TIME_RE.match(raw)
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2))
+        if hour > 23 or minute > 59:
+            raise InputError(f"{text!r} is not a valid 24-hour time (HH:MM).")
+        t = now.astimezone(SGT).replace(
+            hour=hour, minute=minute, second=0, microsecond=0
+        )
+        # "06:30" asked at 23:50 means tomorrow; asked at 06:40 it is simply past.
+        return t + timedelta(days=1) if t < now - timedelta(hours=12) else t
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        raise InputError(
+            f"Could not read time {text!r}. Use 24-hour Singapore time, e.g. '08:15'."
+        ) from None
+    return (dt if dt.tzinfo else dt.replace(tzinfo=SGT)).astimezone(SGT)
+
+
+def split_services(values: Sequence[str] | None) -> set[str]:
+    """Normalise service filters (accepts ['190', '63,10e'] style input)."""
+    out: set[str] = set()
+    for value in values or []:
+        out.update(p.casefold() for p in re.split(r"[,\s]+", str(value)) if p)
+    return out
+
+
+def _parse_arrival(eta: Any) -> datetime | None:
+    if not eta:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(eta))
+    except ValueError:
+        return None
+    return dt.astimezone(SGT) if dt.tzinfo else None
+
+
+def build_departure_plan(
+    services: Sequence[dict[str, Any]],
+    now: datetime,
+    walk_minutes: int,
+    ready_from: datetime | None = None,
+    ready_to: datetime | None = None,
+    wanted: set[str] | None = None,
+) -> dict[str, Any]:
+    """Which buses can be caught, and when to leave. All times are Singapore time.
+
+    A bus is catchable when ``leave_by`` (arrival minus walking time) is not
+    before the later of ``now`` and ``ready_from``; with ``ready_to`` set, buses
+    you would have to leave for after it are left out. DataMall reports only the
+    next three buses per service, so a window reaching past the third bus is
+    reported in ``notes`` rather than guessed.
+    """
+    walk = timedelta(minutes=walk_minutes)
+    start = max(ready_from or now, now)
+    options: list[dict[str, Any]] = []
+    notes: list[str] = []
+    seen: set[str] = set()
+
+    for svc in services:
+        number = str(svc.get("ServiceNo", ""))
+        if wanted and number.casefold() not in wanted:
+            continue
+        seen.add(number.casefold())
+        buses = sorted(
+            (
+                (arrival, bus)
+                for slot in _BUS_SLOTS
+                if (bus := svc.get(slot) or {})
+                and (arrival := _parse_arrival(bus.get("EstimatedArrival")))
+            ),
+            key=lambda pair: pair[0],
+        )
+        for arrival, bus in buses:
+            leave_by = arrival - walk
+            if leave_by < start or (ready_to and leave_by > ready_to):
+                continue
+            item: dict[str, Any] = {
+                "service": number,
+                "arrival": _clock(arrival),
+                "leave_by": _clock(leave_by),
+                "leave_by_at": leave_by.isoformat(timespec="seconds"),
+                "leave_in_minutes": int((leave_by - now).total_seconds() // 60),
+                "arrives_in_minutes": max(
+                    0, int((arrival - now).total_seconds() // 60)
+                ),
+                "wheelchair_accessible": bus.get("Feature") == "WAB",
+            }
+            if bus.get("Load"):
+                item["load"] = _BUS_LOAD.get(bus["Load"], bus["Load"])
+            if bus.get("Type"):
+                item["bus_type"] = _BUS_TYPE.get(bus["Type"], bus["Type"])
+            options.append(item)
+        # Three buses means DataMall may know of more that it is not telling us.
+        if len(buses) == len(_BUS_SLOTS):
+            known_until = buses[-1][0] - walk
+            needed = ready_to or start
+            if needed > known_until:
+                scope = (
+                    f"the window runs to {_clock(needed)}"
+                    if ready_to
+                    else f"you can leave from {_clock(needed)}"
+                )
+                notes.append(
+                    f"Service {number}: DataMall only reports the next "
+                    f"{len(_BUS_SLOTS)} buses, up to leave-by {_clock(known_until)}; "
+                    f"{scope}, so later buses cannot be predicted yet. "
+                    "Check again closer to the time."
+                )
+
+    for missing in sorted((wanted or set()) - seen):
+        notes.append(
+            f"Service {missing.upper()} has no buses reported at this stop right now "
+            "(not serving this stop, or not operating)."
+        )
+    options.sort(key=lambda o: (o["leave_by_at"], o["service"]))
+    if len(options) > PLAN_MAX_OPTIONS:
+        notes.append(f"Showing the first {PLAN_MAX_OPTIONS} of {len(options)} options.")
+        options = options[:PLAN_MAX_OPTIONS]
+    return {
+        "options": options,
+        "notes": notes,
+        "recommendation": recommend(options, start, ready_to),
+    }
+
+
+def recommend(
+    options: Sequence[dict[str, Any]], start: datetime, ready_to: datetime | None
+) -> str:
+    """One-line advice for the first catchable bus, plus the next one."""
+    if not options:
+        window = f"from {_clock(start)}" + (
+            f" to {_clock(ready_to)}" if ready_to else ""
+        )
+        return f"No catchable bus is known for leaving {window}."
+    first = options[0]
+    when = (
+        "leave now"
+        if first["leave_in_minutes"] <= 0
+        else f"leave by {first['leave_by']} (in {first['leave_in_minutes']} min)"
+    )
+    text = f"{first['service']} at {first['arrival']} - {when}"
+    if first.get("load") == "limited standing":
+        text += ", limited standing"
+    later = next((o for o in options[1:] if o["service"] == first["service"]), None)
+    later = later or (options[1] if len(options) > 1 else None)
+    if later:
+        text += (
+            f". Next: {later['service']} at {later['arrival']} "
+            f"(leave by {later['leave_by']})"
+        )
+    return text + "."
+
+
+def train_status_line(value: dict[str, Any] | None, error: str | None = None) -> str:
+    """One short line from the train service alerts feed."""
+    if error or value is None:
+        return f"Train status unavailable ({error or 'no data'})."
+    if value.get("Status") == 1:
+        return "Trains running normally."
+    segments = "; ".join(
+        f"{seg.get('Line', '?')}: {seg.get('Stations', 'see alert')}"
+        for seg in value.get("AffectedSegments") or []
+    )
+    message = next(
+        (m.get("Content") for m in value.get("Message") or [] if m.get("Content")), ""
+    )
+    line = f"Train disruption - {segments or 'see alerts'}"
+    if message:
+        line += f". {message}"
+    return line if len(line) <= 240 else line[:237] + "..."
+
+
 def _limit(limit: int, maximum: int = 50) -> int:
     return max(1, min(int(limit), maximum))
 
@@ -348,6 +581,30 @@ class AppState:
         bus, train, taxi, traffic, other = wrappers
         return cls(client, bus, train, taxi, traffic, other)  # type: ignore[arg-type]
 
+    @property
+    def stops_ready(self) -> bool:
+        """True when the bus-stop list is cached and fresh (no upstream calls)."""
+        fresh = time.monotonic() - self._stops_loaded_at < BUS_STOPS_TTL_SECONDS
+        return self._stops is not None and fresh
+
+    async def arrivals(
+        self, bus_stop_code: str, service_no: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Raw v3 arrival records for a stop (optionally one service)."""
+        if service_no:
+            return await self.bus.arrival(bus_stop_code, service_no.strip())  # type: ignore[arg-type]
+        # Bus.arrival() requires a service; the API doesn't, so go via the same
+        # shared client for the "everything at this stop" case.
+        bus_endpoints = cast(
+            dict[str, str],
+            LTA_SERVICES["PUBLIC_TRANSPORT_SERVICES"][TransportType.BUS],
+        )
+        return await self.bus.lta_api.fetch(
+            bus_endpoints["ARRIVAL"],
+            query_params={"BusStopCode": bus_stop_code},
+            records_key="Services",
+        )
+
     async def bus_stops(self) -> list[dict[str, Any]]:
         """All bus stops, cached for :data:`BUS_STOPS_TTL_SECONDS`."""
         async with self._stops_lock:
@@ -363,13 +620,63 @@ class AppState:
 # ----------------------------------------------------------------------
 
 
-def build_server(client: Any | None = None) -> Any:
+def _bearer_verifier(token: str) -> Any:
+    """FastMCP auth provider accepting exactly one static bearer token.
+
+    Uses a constant-time comparison. FastMCP's own ``StaticTokenVerifier`` is
+    documented as test/dev only and does a plain dict lookup. This is a
+    stop-gap for self-hosted use; it is not OAuth.
+    """
+    from fastmcp.server.auth import AccessToken, TokenVerifier
+
+    expected = token.encode()
+
+    class StaticBearer(TokenVerifier):
+        async def verify_token(self, token: str) -> AccessToken | None:
+            if hmac.compare_digest(token.encode(), expected):
+                return AccessToken(token=token, client_id="ltasg-mcp", scopes=[])
+            return None
+
+    return StaticBearer()
+
+
+def _advertise_only_what_is_used(mcp: Any) -> None:
+    """Trim capabilities FastMCP advertises by default but this server never uses.
+
+    On protocol 2026-07-28, FastMCP derives ``listChanged``/``subscribe`` from
+    ``subscriptions/listen`` being served, and always declares resources and
+    logging. ltasg has fixed tools, no resources and emits no log messages, so
+    claiming otherwise just invites pointless subscriptions. FastMCP has no
+    public switch for this, so we wrap the low-level server's
+    ``get_capabilities``; ``test_mcp_server`` pins the result so a FastMCP
+    change cannot silently alter it.
+    """
+    low = getattr(mcp, "_mcp_server", None)
+    original = getattr(low, "get_capabilities", None)
+    if low is None or original is None:  # FastMCP internals moved; keep its defaults
+        return
+
+    def get_capabilities(*args: Any, **kwargs: Any) -> Any:
+        caps = original(*args, **kwargs)
+        update: dict[str, Any] = {"logging": None, "resources": None}
+        if caps.tools:
+            update["tools"] = caps.tools.model_copy(update={"list_changed": False})
+        if caps.prompts:
+            update["prompts"] = caps.prompts.model_copy(update={"list_changed": False})
+        return caps.model_copy(update=update)
+
+    low.get_capabilities = get_capabilities  # type: ignore[union-attr]
+
+
+def build_server(client: Any | None = None, *, auth_token: str | None = None) -> Any:
     """Create the FastMCP server.
 
     Args:
         client: Optional pre-built client (used by tests). By default a real
             :class:`~ltasg.api.LTADataMall` is created from ``LTA_API_KEY``
             when the server starts, and closed when it stops.
+        auth_token: If given, HTTP transports require ``Authorization: Bearer
+            <token>``. Has no effect on stdio.
     """
     from fastmcp import Context, FastMCP
     from fastmcp.exceptions import ToolError
@@ -400,7 +707,10 @@ def build_server(client: Any | None = None) -> Any:
             "use find_bus_stops to look one up from a name or coordinates."
         ),
         lifespan=app_lifespan,
+        version=__version__,
+        auth=_bearer_verifier(auth_token) if auth_token else None,
     )
+    _advertise_only_what_is_used(mcp)
 
     READ_ONLY = {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": True}
 
@@ -435,6 +745,205 @@ def build_server(client: Any | None = None) -> Any:
     ]
     Limit = Annotated[int, Field(ge=1, le=50, description="Maximum results")]
 
+    @contextlib.asynccontextmanager
+    async def progress_while_loading(ctx: Context, message: str):
+        """Send indeterminate progress every 2 s while a slow load runs."""
+
+        async def beat() -> None:
+            n = 0
+            while True:
+                text = message if n == 0 else f"{message} ({n * 2}s)"
+                await ctx.report_progress(progress=n, total=None, message=text)
+                n += 1
+                await asyncio.sleep(2)
+
+        task = asyncio.create_task(beat())
+        try:
+            yield
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def load_stops(ctx: Context, a: AppState) -> list[dict[str, Any]]:
+        """Bus stops from cache, reporting progress on the slow first load."""
+        if a.stops_ready:
+            return await a.bus_stops()
+        async with progress_while_loading(
+            ctx, "Loading the bus stop list (first use, ~10-20 s)"
+        ):
+            return await a.bus_stops()
+
+    async def resolve_stop(ctx: Context, a: AppState, query: str) -> dict[str, Any]:
+        """A 5-digit code, or a unique stop name, to ``{code, name?, road?}``."""
+        text = query.strip()
+        if text.isdigit() and len(text) == 5:
+            cached = (
+                next(
+                    (s for s in await a.bus_stops() if s.get("BusStopCode") == text),
+                    None,
+                )
+                if a.stops_ready
+                else None
+            )
+            return {
+                "code": text,
+                **pick(cached or {}, ["Description", "RoadName"]),
+            }
+        if not text:
+            raise InputError("bus_stop must be a 5-digit stop code or a stop name.")
+        found = match_stops_by_text(await load_stops(ctx, a), text)
+        exact = [
+            s
+            for s in found
+            if str(s.get("Description", "")).casefold() == text.casefold()
+        ]
+        if len(exact) == 1:
+            found = exact
+        if not found:
+            raise InputError(f"No bus stop matches {text!r}. Try find_bus_stops.")
+        if len(found) > 1:
+            options = "; ".join(
+                f"{s.get('BusStopCode')} ({s.get('Description')}, {s.get('RoadName')})"
+                for s in found[:5]
+            )
+            raise InputError(
+                f"{text!r} matches {len(found)} stops, so I will not guess. "
+                f"Pass one of these codes as bus_stop: {options}"
+                + (" ..." if len(found) > 5 else "")
+            )
+        s = found[0]
+        return {
+            "code": s.get("BusStopCode"),
+            **pick(s, ["Description", "RoadName"]),
+        }
+
+    # -- Commute ------------------------------------------------------
+
+    @tool
+    async def plan_departure(
+        ctx: Context,
+        bus_stop: Annotated[
+            str, Field(description="5-digit bus stop code, or a stop name")
+        ],
+        walk_minutes: Annotated[
+            int,
+            Field(
+                ge=0,
+                le=90,
+                description="Minutes to walk from where you leave to the stop",
+            ),
+        ],
+        services: Annotated[
+            list[str] | None,
+            Field(description="Only these services, e.g. ['190','63']. Default: all"),
+        ] = None,
+        ready_from: Annotated[
+            str | None,
+            Field(description="Earliest leave time, SGT 'HH:MM' (default now)"),
+        ] = None,
+        ready_to: Annotated[
+            str | None,
+            Field(description="Latest leave time, SGT 'HH:MM' (default none)"),
+        ] = None,
+    ) -> dict:
+        """Which bus to catch and when to leave, all in Singapore time.
+
+        Returns the catchable buses (arrival, leave_by = arrival minus walk time,
+        minutes until you must leave, load, wheelchair access) sorted by leave_by,
+        a one-line recommendation, and a short train status. DataMall only reports
+        the next 3 buses per service (roughly 30 minutes); if your window goes past
+        that, `notes` says so instead of guessing. Stateless: pass your stop, walk
+        time and services every call."""
+        a = app(ctx)
+        asked_at = now_sgt()
+        start = parse_sgt_time(ready_from, asked_at) if ready_from else None
+        end = parse_sgt_time(ready_to, asked_at) if ready_to else None
+        if end and end < asked_at:
+            raise InputError(f"ready_to ({_clock(end)}) has already passed.")
+        if start and end and end < start:
+            raise InputError("ready_to is earlier than ready_from.")
+        stop = await resolve_stop(ctx, a, bus_stop)
+
+        async def train() -> str:
+            try:
+                return train_status_line(await a.train.service_alerts())
+            except Exception as exc:
+                reason = describe_error(exc)
+                if reason is None:
+                    raise
+                return train_status_line(None, reason)
+
+        arrivals, train_status = await asyncio.gather(a.arrivals(stop["code"]), train())
+        now = now_sgt()
+        plan = build_departure_plan(
+            arrivals, now, walk_minutes, start, end, split_services(services) or None
+        )
+        return {
+            "as_of": _clock(now),
+            "timezone": "Asia/Singapore",
+            "stop": {
+                "code": stop["code"],
+                "name": stop.get("Description"),
+                "road": stop.get("RoadName"),
+            },
+            "walk_minutes": walk_minutes,
+            "window": {
+                "ready_from": _clock(max(start or now, now)),
+                "ready_to": _clock(end) if end else None,
+            },
+            "recommendation": plan["recommendation"],
+            "options": plan["options"],
+            "notes": plan["notes"],
+            "train_status": train_status,
+        }
+
+    @mcp.prompt(
+        name="morning_commute",
+        description=(
+            "Instructions for an assistant to send a heads-up and a 'leave now' "
+            "reminder for a bus commute using plan_departure."
+        ),
+    )
+    def morning_commute(
+        bus_stop: str,
+        walk_minutes: str,
+        services: str = "",
+        ready_from: str = "",
+        ready_to: str = "",
+    ) -> str:
+        wanted = [x for x in re.split(r"[,\s]+", services) if x]
+        args = [f"bus_stop={bus_stop!r}", f"walk_minutes={walk_minutes}"]
+        if wanted:
+            args.append(f"services={wanted!r}")
+        if ready_from:
+            args.append(f"ready_from={ready_from!r}")
+        if ready_to:
+            args.append(f"ready_to={ready_to!r}")
+        call = f"plan_departure({', '.join(args)})"
+        return (
+            "You are helping the user catch a bus in Singapore. Use the ltasg "
+            "tools; all times they return are already Singapore time, so do not "
+            "convert or recompute them.\n\n"
+            "HEADS-UP (about 25 minutes before the user is ready):\n"
+            f"1. Call {call}.\n"
+            "2. Message the user: lead with `recommendation`, then `train_status`. "
+            "If `notes` is not empty, pass it on briefly. In particular, if it says "
+            "the window is beyond what DataMall reports, say that later buses cannot "
+            "be predicted yet and offer to check again later. Never invent timings.\n"
+            "3. Set ONE one-off reminder for 1 minute before `options[0].leave_by_at` "
+            "using your own scheduler. Do not poll.\n\n"
+            "LEAVE NOW (when that reminder fires):\n"
+            f"4. Call plan_departure again with the same arguments but ready_from set "
+            "to the current time, because arrivals move by a few minutes.\n"
+            "5. Message: 'Leave now: ' plus the new `recommendation`. If the new first "
+            "option's `leave_in_minutes` is more than 3, say it has slipped and "
+            "reschedule once for its `leave_by_at`.\n\n"
+            "If `options` is empty, say plainly that no catchable bus is known and "
+            "offer to check again in a few minutes. If the call fails, report the "
+            "error as is."
+        )
+
     # -- Bus ----------------------------------------------------------
 
     @tool
@@ -449,21 +958,7 @@ def build_server(client: Any | None = None) -> Any:
         per service, with crowding and wheelchair access. Omit service_no to see
         every service at the stop."""
         code = _check_bus_stop_code(bus_stop_code)
-        a = app(ctx)
-        if service_no:
-            services = await a.bus.arrival(code, service_no.strip())  # type: ignore[arg-type]
-        else:
-            # Bus.arrival() requires a service; the API doesn't, so go via the
-            # same shared client for the "everything at this stop" case.
-            bus_endpoints = cast(
-                dict[str, str],
-                LTA_SERVICES["PUBLIC_TRANSPORT_SERVICES"][TransportType.BUS],
-            )
-            services = await a.bus.lta_api.fetch(
-                bus_endpoints["ARRIVAL"],
-                query_params={"BusStopCode": code},
-                records_key="Services",
-            )
+        services = await app(ctx).arrivals(code, service_no)
         return {
             "bus_stop_code": code,
             "services": trim_bus_arrivals(services, _now()),
@@ -489,39 +984,25 @@ def build_server(client: Any | None = None) -> Any:
             raise InputError("lat and long must be given together.")
         if lat is not None and long is not None:
             _check_coords(lat, long)
-        stops = await app(ctx).bus_stops()
+        stops = await load_stops(ctx, app(ctx))
 
         matches: list[tuple[float | None, dict[str, Any]]] = [(None, s) for s in stops]
         if lat is not None and long is not None:
             matches = list(nearest(stops, lat, long, radius_km))  # type: ignore[arg-type]
         if query:
             terms = query.casefold().split()
-            matches = [
-                (d, s)
-                for d, s in matches
-                if all(
-                    t
-                    in f"{s.get('BusStopCode', '')} {s.get('Description', '')} "
-                    f"{s.get('RoadName', '')}".casefold()
-                    for t in terms
-                )
-            ]
+            matches = [(d, st) for d, st in matches if _stop_matches(st, terms)]
             if lat is None:
-                q = query.casefold()
-                matches.sort(
-                    key=lambda m: (
-                        m[1].get("BusStopCode") != query.strip(),
-                        not str(m[1].get("Description", "")).casefold().startswith(q),
-                    )
-                )
+                ranked = match_stops_by_text([st for _, st in matches], query)
+                matches = [(None, st) for st in ranked]
         out = []
-        for dist, s in matches[: _limit(limit)]:
+        for dist, st in matches[: _limit(limit)]:
             item = {
-                "bus_stop_code": s.get("BusStopCode"),
-                "name": s.get("Description"),
-                "road": s.get("RoadName"),
-                "lat": s.get("Latitude"),
-                "long": s.get("Longitude"),
+                "bus_stop_code": st.get("BusStopCode"),
+                "name": st.get("Description"),
+                "road": st.get("RoadName"),
+                "lat": st.get("Latitude"),
+                "long": st.get("Longitude"),
             }
             if dist is not None:
                 item["distance_m"] = round(dist)
@@ -931,7 +1412,25 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         raise SystemExit(2)
 
-    server = build_server()
+    token = os.environ.get(TOKEN_ENV_VAR, "").strip() or None
+    if args.transport == "http":
+        if token is None and not is_loopback_host(args.host):
+            print(
+                "Refusing to serve HTTP on a non-loopback host without "
+                "authentication. Set LTASG_MCP_TOKEN to a secret of at least "
+                f"{MIN_TOKEN_LENGTH} characters (clients send it as "
+                "'Authorization: Bearer <token>'), or bind to 127.0.0.1.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        if token is not None and len(token) < MIN_TOKEN_LENGTH:
+            print(
+                f"LTASG_MCP_TOKEN must be at least {MIN_TOKEN_LENGTH} characters.",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+
+    server = build_server(auth_token=token if args.transport == "http" else None)
     if args.transport == "http":
         server.run(transport="http", host=args.host, port=args.port)
     else:
