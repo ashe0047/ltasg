@@ -924,9 +924,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     if not os.environ.get(API_KEY_ENV_VAR, "").strip():
         print(
-            f"{API_KEY_ENV_VAR} is not set. Request a key at "
+            "LTA_API_KEY is not set. Request a key at "
             "https://datamall.lta.gov.sg/ and export it, e.g.\n"
-            f"  {API_KEY_ENV_VAR}=... ltasg-mcp",
+            "  LTA_API_KEY=... ltasg-mcp",
             file=sys.stderr,
         )
         raise SystemExit(2)
