@@ -2,6 +2,30 @@
 
 <!-- version list -->
 
+## v1.1.1 (2026-12-17)
+
+### Bug Fixes
+
+- **mcp**: Blank input, stop-list resilience, error masking, radius, helpers
+  ([#49](https://github.com/ashe0047/ltasg/pull/49),
+  [`026727e`](https://github.com/ashe0047/ltasg/commit/026727e6a6bb1fd8d0fb12dc38ce1feb55cd6b69))
+
+### Chores
+
+- **deps**: Fold in dependabot bumps; ci: fix sigstore release step
+  ([#48](https://github.com/ashe0047/ltasg/pull/48),
+  [`d047588`](https://github.com/ashe0047/ltasg/commit/d0475889661b9ed31def5bb161370d7496d75db9))
+
+- **deps**: Fold in open dependabot bumps ([#48](https://github.com/ashe0047/ltasg/pull/48),
+  [`d047588`](https://github.com/ashe0047/ltasg/commit/d0475889661b9ed31def5bb161370d7496d75db9))
+
+### Continuous Integration
+
+- Stop sigstore action using a disallowed release action
+  ([#48](https://github.com/ashe0047/ltasg/pull/48),
+  [`d047588`](https://github.com/ashe0047/ltasg/commit/d0475889661b9ed31def5bb161370d7496d75db9))
+
+
 ## v1.1.0 (2026-12-17)
 
 ### Bug Fixes
