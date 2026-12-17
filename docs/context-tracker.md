@@ -817,3 +817,7 @@ python3 -m unittest test.test.TestTrafficE2E -v  # verify 3 new E2E tests pass
 - EV connector status `0` is labelled "occupied" and `1` "available"; only 0 and 1 were observed live, other codes pass through as `status <code>`. This mapping follows the DataMall guide and should be re-checked if LTA changes it.
 - Live probing used the `DATAMALL_API_KEY` environment variable; the server itself reads `LTA_API_KEY`. No key or live response is stored in code, tests or fixtures (tests use synthetic data in the observed shapes).
 - Tests use FastMCP's in-memory `Client` with a fake `LTADataMall`; none call LTA. A stdio smoke test confirmed the console script starts and lists 14 tools.
+
+### Dependency floor and pins (2026-12-17)
+
+- `requirements.txt` pins bumped to clear 19 advisories (aiohttp 3.14.5, multidict 6.9.1, setuptools 84.1.0, yarl 1.25.1). The library floor in `pyproject.toml` was raised from `aiohttp >= 3.13.4` to `aiohttp >= 3.14.4` (the first fixed release), so a fresh `pip install ltasg` can no longer resolve a vulnerable aiohttp. Base install is still aiohttp only.
